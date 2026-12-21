@@ -1,6 +1,20 @@
-# mi-connect-lite
+# MiConnectLite · Windows 多设备测试版
 
 > 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
+
+本分支基于 [CakeAL/mi-connect-lite v0.2.1](https://github.com/CakeAL/mi-connect-lite/tree/v0.2.1)，主要面向 Windows 11 x64。使用自己的小米账号，已安装过其他版本时请先从托盘退出。
+
+- 在互传页固定首选设备或快速切换。右键发送会在当前显示器中央打开独立窗口，点击目标设备后才开始传输。
+- 支持多台同账号设备同步剪贴板。在「设置 → 手机通知 → 设备与应用」中，分别选择每台设备要同步的应用。
+- 设备名称无法识别为手机或平板时，默认显示电脑图标。图标只用于展示。
+
+**[下载 Windows 11 x64 测试包](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/windows-multi-device-0.2.1-test.1)** · [测试说明](tools/windows/test-package/测试说明.txt) · [本地构建](tools/windows/test-package/README.md) · [Windows 客户端文档](apps/desktop-gpui/README.md)
+
+| 右键发送（示例设备） | 单台设备通知应用（示例名单） |
+| --- | --- |
+| <img src="pic/windows-send-to.png" width="510" alt="右键发送窗口"> | <img src="pic/windows-notification-apps.png" width="270" alt="按设备勾选通知应用"> |
+
+## 上游项目介绍
 
 用 **Rust** 实现 HyperConnect / Lyra 跨平台互操作核心，macOS 客户端采用 **Rust + SwiftUI**，Windows 客户端采用 **Rust + GPUI**。**无需 Electron、不依赖官方「小米互联服务.app」，手机端也不用安装第三方伴侣 App**，直接与 HyperOS 的「小米互传」「妙享桌面」、跨设备剪贴板和通知能力互通。
 
@@ -74,7 +88,7 @@
 
 ## 下载
 
-**[下载最新 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+**[下载上游原版 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
