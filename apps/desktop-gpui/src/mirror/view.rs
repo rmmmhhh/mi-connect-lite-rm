@@ -200,6 +200,8 @@ pub enum Phase {
     Connecting,
     /// The phone is asking the user to allow mirroring.
     AwaitingPhone,
+    /// The phone supplied a video port but no access unit has arrived yet.
+    AwaitingVideo,
     /// Pictures are arriving.
     Streaming {
         /// Video width in pixels.
@@ -220,6 +222,7 @@ impl Phase {
         match self {
             Self::Connecting => "正在连接手机…",
             Self::AwaitingPhone => "请在手机上允许投屏",
+            Self::AwaitingVideo => "正在等待投屏画面…",
             Self::Streaming { .. } => "等待画面…",
             Self::Stopped(_) => "投屏已结束",
         }
@@ -230,7 +233,8 @@ impl Phase {
     pub fn detail(&self) -> Option<String> {
         match self {
             Self::Connecting => Some("手机与电脑需在同一网络，并登录同一小米账号".to_owned()),
-            Self::AwaitingPhone => Some("手机上会弹出「允许投屏」确认，点允许后开始".to_owned()),
+            Self::AwaitingPhone => Some("如手机弹出投屏请求，请点允许".to_owned()),
+            Self::AwaitingVideo => Some("已收到手机配置，尚未收到视频帧".to_owned()),
             Self::Streaming {
                 width,
                 height,
@@ -246,8 +250,10 @@ impl Phase {
         match event {
             MirrorStateEvent::Connecting => *self = Self::Connecting,
             MirrorStateEvent::AwaitingPhoneConfirmation => *self = Self::AwaitingPhone,
-            MirrorStateEvent::Configured { .. } => {
-                if matches!(self, Self::Stopped(_)) {
+            MirrorStateEvent::Configured { mirror_port, .. } => {
+                if *mirror_port != 0 && !matches!(self, Self::Streaming { .. }) {
+                    *self = Self::AwaitingVideo;
+                } else if matches!(self, Self::Stopped(_)) {
                     *self = Self::Connecting;
                 }
             }
@@ -3194,6 +3200,25 @@ mod tests {
             .push(MirrorStateEvent::AwaitingPhoneConfirmation);
         h.draw();
         assert_eq!(phase(&h), Phase::AwaitingPhone);
+
+        // The phone can follow its RTSP port announcement with a zero-port
+        // status update before sending the first picture.
+        for port in [7236, 0] {
+            h.link
+                .events
+                .lock()
+                .unwrap()
+                .push(MirrorStateEvent::Configured {
+                    session_id: 1,
+                    screen_id: 0,
+                    width: 1080,
+                    height: 2340,
+                    mirror_port: port,
+                    is_landscape: false,
+                });
+            h.draw();
+            assert_eq!(phase(&h), Phase::AwaitingVideo);
+        }
 
         h.streaming();
         assert_eq!(
