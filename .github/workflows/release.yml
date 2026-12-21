@@ -8,6 +8,15 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      platform:
+        description: "Build platform"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
       version:
         description: "Release version (e.g. 0.2.1)"
         required: false
@@ -26,6 +35,7 @@ jobs:
   # run in the separate CI workflow so a release is not held up by that suite.
   build:
     name: Build macOS (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'windows'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -120,6 +130,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x86_64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'macos'
     runs-on: windows-latest
     env:
       # Keep C-toolchain artifacts on an ASCII path; the app workspace and
