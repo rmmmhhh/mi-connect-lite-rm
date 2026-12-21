@@ -6,7 +6,7 @@
     xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
     xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
     IgnorableNamespaces="uap com desktop4 desktop5 rescap">
-  <Identity Name="MiConnectLite.LocalExplorer" Publisher="CN=MiConnectLiteLocal, OID.2.25.311729368913984317654407730594956997722=1" Version="1.0.1.0" ProcessorArchitecture="x64" />
+  <Identity Name="MiConnectLite.LocalExplorer" Publisher="CN=MiConnectLiteLocal, OID.2.25.311729368913984317654407730594956997722=1" Version="1.0.2.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>MiConnectLite 资源管理器扩展</DisplayName>
     <PublisherDisplayName>MiConnectLite 本地构建</PublisherDisplayName>

@@ -2,12 +2,15 @@
 [CmdletBinding()]
 param(
     [string] $Client = 'C:\mcl-target\release\MiConnectLite.exe',
-    [string] $Output = (Join-Path $PSScriptRoot '../../../target/windows-test'),
-    [string] $Runtime
+    [string] $Output,
+    [string] $Runtime,
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$')]
+    [string] $Version = '0.2.1'
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../../..").Path
 $Client = (Resolve-Path -LiteralPath $Client).Path
+if (!$Output) { $Output = Join-Path $repo "target/windows-test" }
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 if (!$Runtime) {
@@ -22,6 +25,9 @@ if (!$Runtime -or (Get-AuthenticodeSignature -FilePath $Runtime).Status -ne 'Val
 }
 $work = (New-Item -ItemType Directory -Path (Join-Path $Output ([guid]::NewGuid().ToString('N')))).FullName
 & "$PSScriptRoot/../explorer/build.ps1" -Output "$work/Explorer"
+$launcher = Join-Path $work 'DesktopLauncher.exe'
+& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Windows.Forms.dll "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$launcher" "$PSScriptRoot\Launcher.cs"
+if ($LASTEXITCODE) { throw 'Desktop launcher build failed' }
 $payload = [ordered]@{
     'MiConnectLite.exe' = $Client
     'vcruntime140.dll' = $Runtime
@@ -29,7 +35,7 @@ $payload = [ordered]@{
     'LICENSE.txt' = "$repo/LICENSE"
     '测试说明.txt' = "$PSScriptRoot/测试说明.txt"
 }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $archive = Join-Path $work 'Payload.zip'
 $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
 try {
@@ -37,13 +43,37 @@ try {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $item.Value, $item.Key) | Out-Null
     }
 } finally { $zip.Dispose() }
-$out = Join-Path $Output 'MiConnectLite-Test-0.2.1-win-x64.exe'
-& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll "/win32manifest:$PSScriptRoot\app.manifest" "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$out" "/resource:$archive,Payload.zip" "$PSScriptRoot\TestPack.cs" /r:System.IO.Compression.dll
+$out = Join-Path $Output "MiConnectLite-$Version-windows-x86_64-setup.exe"
+& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll "/win32manifest:$PSScriptRoot\app.manifest" "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$out" "/resource:$archive,Payload.zip" "/resource:$launcher,DesktopLauncher.exe" "$PSScriptRoot\TestPack.cs" /r:System.IO.Compression.dll
 if ($LASTEXITCODE) { throw 'Installer build failed' }
 $test = Start-Process -FilePath $out -WorkingDirectory $work -ArgumentList '--verify-package' -WindowStyle Hidden -Wait -PassThru
-if ($test.ExitCode) { throw 'Installer extraction failed' }
+if ($test.ExitCode) { throw "Installer verification failed: $($test.ExitCode)" }
+$desktop = Join-Path $work 'VerifyDesktop'
+$entries = @(Get-ChildItem -LiteralPath $desktop -Force)
+if ($entries.Count -ne 1 -or $entries[0].Name -ne 'MiConnectLite.exe' -or
+    (Get-FileHash $launcher).Hash -ne (Get-FileHash $entries[0].FullName).Hash) {
+    throw 'Expected only the launcher on the desktop'
+}
 foreach ($item in $payload.GetEnumerator()) {
     $extracted = Join-Path "$work/VerifyPayload" $item.Key
     if ((Get-FileHash $item.Value).Hash -ne (Get-FileHash $extracted).Hash) { throw "Mismatch: $extracted" }
 }
-Get-FileHash -LiteralPath $out
+# Portable bundle has no Appx dependency. Include the per-user classic menu helper.
+$portable = Join-Path $Output "MiConnectLite-$Version-windows-x86_64.zip"
+$files = @("$work/VerifyPayload/MiConnectLite.exe", "$work/VerifyPayload/vcruntime140.dll",
+           "$work/VerifyPayload/LICENSE.txt", "$work/VerifyPayload/测试说明.txt",
+           "$PSScriptRoot/../setup-explorer.ps1")
+Compress-Archive -LiteralPath $files -DestinationPath $portable -Force
+$check = Join-Path $work 'VerifyPortable'
+Expand-Archive -LiteralPath $portable -DestinationPath $check
+foreach ($file in $files) {
+    if ((Get-FileHash $file).Hash -ne (Get-FileHash (Join-Path $check (Split-Path $file -Leaf))).Hash) {
+        throw "Portable package mismatch: $file"
+    }
+}
+foreach ($file in @($out, $portable)) {
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    $line = "$hash  $(Split-Path $file -Leaf)"
+    Set-Content -LiteralPath "$file.sha256" -Encoding ascii -Value $line
+    Write-Host $line
+}

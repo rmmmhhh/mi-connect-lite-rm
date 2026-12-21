@@ -10,9 +10,9 @@
 // or a client from a different profile.
 inline std::wstring client_path() {
     PWSTR raw{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw))) return {};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) return {};
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(raw, CoTaskMemFree);
-    return std::wstring(folder.get()) + L"\\MiConnectLite 多设备版\\MiConnectLite.exe";
+    return std::wstring(folder.get()) + L"\\Programs\\MiConnectLite\\MiConnectLite.exe";
 }
 
 inline HRESULT stage_files(const std::vector<std::wstring>& paths) {

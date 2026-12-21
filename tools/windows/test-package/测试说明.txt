@@ -1,20 +1,26 @@
-﻿MiConnectLite 多设备测试版　Windows 11 x64
+﻿MiConnectLite 多设备测试版　Windows 10 22H2 / Windows 11 x64（Windows 10 待实机验证）
 基于 CakeAL/mi-connect-lite v0.2.1 修改。非小米官方发布，测试包与主程序未签名。
 https://github.com/CakeAL/mi-connect-lite
 
-启动和连接
-双击本文件夹内的 MiConnectLite.exe，点右下角托盘中的橙色图标。关闭面板会保留后台服务，退出请使用托盘右键菜单。
+已知问题
+Windows 10 22H2 模拟器（QEMU 虚拟机）中，手机允许投屏后仍可能没有画面。实体 Windows 10 电脑尚未验证。
+
+安装和启动
+安装版请先退出旧版，双击安装包选择「安装并运行」。桌面只创建 MiConnectLite.exe 启动器，依赖文件在 %LOCALAPPDATA%\Programs\MiConnectLite。启动器不能单独发给其他电脑，请分享安装包。已识别的旧桌面程序目录会整体备份到 %LOCALAPPDATA%\Programs\MiConnectLite-Backups。旧版已安装 Windows 11 共享扩展的，升级时请勾选更新扩展。
+便携版先完整解压 ZIP，再运行目录里的 MiConnectLite.exe。
+启动后点右下角托盘中的橙色图标。关闭面板会保留后台服务，退出请使用托盘右键菜单。
 手机和电脑连接同一局域网，手机开启小米互传。请使用自己的账号。请勿同时运行多个版本。已使用过 MiConnectLite 的电脑会沿用本机现有配置。
 在受信任的专用网络内测试。同步剪贴板默认开启，可在「剪贴板」页关闭。手机通知在设置中按设备选择应用。
 
 右键发送
-解压时勾选经典右键菜单后，选中文件或文件夹，按 Shift + F10，点「发送到手机（MiConnectLite）」。
+Windows 10 在安装时勾选右键菜单，选中文件或文件夹后直接右键。Windows 11 可按 Shift + F10。点击「发送到手机（MiConnectLite）」。
 在居中窗口左侧确认文件，点击右边的设备即开始发送。未识别出手机或平板型号的设备显示电脑图标。
 Windows 11 的共享和应用扩展为可选的本地未签名 MSIX。若系统不支持安装，可使用经典菜单。请勿改名或移动本文件夹。
+便携 ZIP 请先完整解压，保留同目录的运行库。在该目录打开 PowerShell，运行 .\setup-explorer.ps1 注册经典菜单和「发送到」快捷方式，运行 .\setup-explorer.ps1 -Remove 移除。
 不装菜单也可以从主程序的「互传」页选择文件。
 
 移除
-请先在设置中关闭登录时自动启动，再从托盘退出。在测试包中点击「移除经典右键菜单」。若装过共享扩展，在 Windows 设置的已安装应用中卸载「MiConnectLite 资源管理器扩展」。最后移除桌面的程序文件夹。个人配置和接收文件会保留。
+请先在设置中关闭登录时自动启动，再从托盘退出。在测试包中点击「移除经典右键菜单」。若装过共享扩展，在 Windows 设置的已安装应用中卸载「MiConnectLite 资源管理器扩展」。安装版删除桌面的 MiConnectLite.exe 和 %LOCALAPPDATA%\Programs\MiConnectLite 程序目录。若旧版装过「发送到」快捷方式，在资源管理器地址栏输入 shell:sendto，删除「小米手机（MiConnectLite）」快捷方式。便携版移除菜单后删除解压目录。请保留自己的配置、接收文件和需要的备份。
 
 反馈
 请说明 Windows 版本、手机型号、系统版本、操作步骤和结果。截图前遮挡个人信息，请勿发送账号凭据、验证码或私钥。

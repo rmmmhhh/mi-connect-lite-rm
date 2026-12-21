@@ -1,10 +1,11 @@
 ﻿# Per-user Explorer integration for the standalone Windows build.
 [CmdletBinding()]
 param(
-    [string] $ExePath = (Join-Path $PSScriptRoot 'MiConnectLite.exe'),
+    [string] $ExePath,
     [switch] $Remove
 )
 $ErrorActionPreference = 'Stop'
+if (!$ExePath) { $ExePath = Join-Path $PSScriptRoot "MiConnectLite.exe" }
 $exe = [IO.Path]::GetFullPath($ExePath)
 $dir = [IO.Path]::GetDirectoryName($exe)
 $relative = 'Software\Classes\AllFilesystemObjects\shell\MiConnectLite.SendToPhone'
