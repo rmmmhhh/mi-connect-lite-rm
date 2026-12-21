@@ -3,8 +3,7 @@
 //! One palette for both appearances, the Fluent 2 type ramp, and the small
 //! reusable control set (titlebar strip, buttons, navigation tabs, cards,
 //! InfoBar, status bar) so the panel and any future windows share exactly one
-//! implementation. Every metric is transcribed from WinUI 3's own theme
-//! resources; the source file is named next to each constant.
+//! implementation. The flyout uses a vertical navigation rail and a shared content width.
 
 use std::time::Duration;
 
@@ -19,7 +18,7 @@ use gpui::{
 /// WinUI theme resources write alpha first; gpui's `rgba` reads alpha *last*
 /// (`0xRRGGBBAA`). Passing the tokens straight through turned
 /// `ControlFillColorDefault #B3FFFFFF` into opaque cyan and
-/// `TextFillColorPrimary #E4000000` into fully transparent, which is exactly
+/// `TextFillColorPrimary #FF19253A` into fully transparent, which is exactly
 /// how the panel lost its text. Every token in [`Palette`] goes through here.
 /// Plain `#RRGGBB` literals must use [`opaque`] instead: `argb(0xffffff)`
 /// reads as alpha 0, which is how the logo glyph, the stop button label and
@@ -79,17 +78,8 @@ fn text(style: TextStyle) -> gpui::Div {
 
 /// One colour scheme for every surface the panel paints.
 ///
-/// Every value is a WinUI 3 theme resource, transcribed from
-/// `Common_themeresources_any.xaml` (`Light` and `Default` = Dark
-/// dictionaries) so the shell uses the same colours the real Win11 controls
-/// do. Colours are stored as `0xAARRGGBB` and rendered through `argb`,
-/// because most of them are semi-transparent overlays on the window
-/// background.
-///
-/// The accent is Windows 11's default blue ramp; Fluent fills with Dark1 in
-/// the light theme and Light2 in the dark one, with hover and pressed as the
-/// same colour at 0.9 and 0.8 opacity (`AccentFillColorSecondary` /
-/// `Tertiary` are defined exactly that way).
+/// Fluent control states with custom surface, status and accent colours.
+/// Values use AARRGGBB and go through `argb` for GPUI.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -175,20 +165,20 @@ pub struct Palette {
     pub focus_inner: u32,
 }
 
-/// Windows 11 Fluent dark theme (`Default` dictionary).
+/// Dark surfaces and controls.
 const DARK: Palette = Palette {
-    bg: 0xFF202020,
-    bg_secondary: 0xFF1C1C1C,
-    bg_tertiary: 0xFF282828,
-    layer: 0x4C3A3A3A,
+    bg: 0xFF141923,
+    bg_secondary: 0xFF191F2B,
+    bg_tertiary: 0xFF232D3D,
+    layer: 0xFF202938,
     layer_alt: 0x0DFFFFFF,
-    card_stroke: 0x19000000,
+    card_stroke: 0xFF313D50,
     divider: 0x15FFFFFF,
     control: 0x0FFFFFFF,
     control_hover: 0x15FFFFFF,
     control_pressed: 0x08FFFFFF,
     control_disabled: 0x0BFFFFFF,
-    control_alt: 0x19000000,
+    control_alt: 0xFF313D50,
     control_alt_hover: 0x0BFFFFFF,
     control_alt_pressed: 0x12FFFFFF,
     control_stroke: 0x12FFFFFF,
@@ -207,27 +197,27 @@ const DARK: Palette = Palette {
     accent_text_hover: 0xFF60CDFF,
     accent_text_pressed: 0xFF60CDFF,
     on_accent: 0xFF000000,
-    success: 0xFF6CCB5F,
+    success: 0xFF61DEAF,
     critical: 0xFFFF99A4,
     caution: 0xFFFCE100,
     attention: 0xFF60CDFF,
-    success_bg: 0xFF393D1B,
+    success_bg: 0xFF163E37,
     critical_bg: 0xFF442726,
     caution_bg: 0xFF433519,
-    attention_bg: 0x08FFFFFF,
+    attention_bg: 0xFF243D59,
     focus_outer: 0xFFFFFFFF,
     focus_inner: 0xB3000000,
 };
 
-/// Windows 11 Fluent light theme (`Light` dictionary).
+/// Light surfaces and controls.
 const LIGHT: Palette = Palette {
-    bg: 0xFFF3F3F3,
-    bg_secondary: 0xFFEEEEEE,
-    bg_tertiary: 0xFFF9F9F9,
-    layer: 0x80FFFFFF,
+    bg: 0xFFF4F6FA,
+    bg_secondary: 0xFFFFFFFF,
+    bg_tertiary: 0xFFFFFFFF,
+    layer: 0xFFFFFFFF,
     layer_alt: 0xFFFFFFFF,
-    card_stroke: 0x0F000000,
-    divider: 0x0F000000,
+    card_stroke: 0xFFE0E6EF,
+    divider: 0xFFE7ECF3,
     control: 0xB3FFFFFF,
     control_hover: 0x80F9F9F9,
     control_pressed: 0x4DF9F9F9,
@@ -235,31 +225,31 @@ const LIGHT: Palette = Palette {
     control_alt: 0x06000000,
     control_alt_hover: 0x0F000000,
     control_alt_pressed: 0x18000000,
-    control_stroke: 0x0F000000,
+    control_stroke: 0xFFD8E0EB,
     control_strong_stroke: 0x72000000,
     control_strong_fill: 0x72000000,
     subtle_hover: 0x09000000,
     subtle_pressed: 0x06000000,
-    text: 0xE4000000,
-    text_secondary: 0x9E000000,
+    text: 0xFF19253A,
+    text_secondary: 0xFF586981,
     text_tertiary: 0x72000000,
     text_disabled: 0x5C000000,
-    accent: 0xFF005FB8,
-    accent_hover: 0xE6005FB8,
-    accent_pressed: 0xCC005FB8,
-    accent_text: 0xFF003E92,
+    accent: 0xFF2563DB,
+    accent_hover: 0xE62563DB,
+    accent_pressed: 0xCC2563DB,
+    accent_text: 0xFF2059C8,
     accent_text_hover: 0xFF001A68,
-    accent_text_pressed: 0xFF005FB8,
+    accent_text_pressed: 0xFF2563DB,
     on_accent: 0xFFFFFFFF,
-    success: 0xFF0F7B0F,
+    success: 0xFF087654,
     critical: 0xFFC42B1C,
     caution: 0xFF9D5D00,
-    attention: 0xFF0078D4,
-    success_bg: 0xFFDFF6DD,
+    attention: 0xFF2563DB,
+    success_bg: 0xFFDEF7EB,
     critical_bg: 0xFFFDE7E9,
     caution_bg: 0xFFFFF4CE,
-    attention_bg: 0x80F6F6F6,
-    focus_outer: 0xE4000000,
+    attention_bg: 0xFFE6EFFF,
+    focus_outer: 0xFF19253A,
     focus_inner: 0xB3FFFFFF,
 };
 
@@ -277,13 +267,18 @@ pub const TITLEBAR_H: f32 = 32.0;
 /// Caption button width in DIPs.
 pub const CAPTION_W: f32 = 46.0;
 /// Panel design width in DIPs (used for titlebar hit tests).
-pub const PANEL_W: f32 = 420.0;
+pub const PANEL_W: f32 = 576.0;
 /// Panel design height in DIPs.
-pub const PANEL_H: f32 = 680.0;
+pub const PANEL_H: f32 = 640.0;
 /// Height of the bottom status bar.
 pub const STATUS_BAR_H: f32 = 36.0;
-/// Horizontal padding of the page content, matching Win11 Settings (14px).
-pub const PAGE_PAD: f32 = 14.0;
+/// Shorter work areas keep a margin above the tray and scroll the page body.
+pub const PANEL_MIN_H: f32 = 480.;
+pub fn panel_height(work_area: f32) -> f32 {
+    (work_area - 24.).floor().clamp(PANEL_MIN_H, PANEL_H)
+}
+/// Horizontal padding shared by page content and fixed toolbars.
+pub const PAGE_PAD: f32 = 18.0;
 
 /// Asset path for the embedded brand mark PNG.
 pub const BRAND_LOGO_PATH: &str = "brand/logo.png";
@@ -344,6 +339,8 @@ pub fn titlebar(
     };
     div()
         .h(px(TITLEBAR_H))
+        .flex_shrink_0()
+        .bg(argb(p.layer))
         .flex()
         .flex_row()
         .child(
@@ -355,7 +352,7 @@ pub fn titlebar(
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .pl(px(12.))
+                .pl(px(PAGE_PAD))
                 .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(dot)))
                 .child(
                     div()
@@ -758,7 +755,7 @@ impl ButtonVariant {
 /// Win11 `Button` metrics from `Button_themeresources.xaml`: 32px tall,
 /// 11px horizontal padding, 4px corner radius, 14px text on a 20px line.
 const BTN_H: f32 = 32.0;
-const BTN_RADIUS: f32 = 4.0;
+const BTN_RADIUS: f32 = 7.0;
 
 /// A Win11 button sized to its label, so an action beside a text field or
 /// in a section header never eats half the row.
@@ -799,7 +796,7 @@ pub fn button(
 /// The macOS app puts the service identity at the very top of every tab; this
 /// is the same block in Fluent clothing: the brand mark, a `Subtitle` device
 /// name with the live status, a `Caption` detail line, and a real `Button`
-/// (Critical while running, Accent while stopped) as the one action.
+/// (Standard while running, Accent while stopped) as the one action.
 pub fn status_header(
     title: &str,
     online: bool,
@@ -809,9 +806,9 @@ pub fn status_header(
     on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let (label, variant) = if running {
-        ("停止", ButtonVariant::Critical)
+        ("停止服务", ButtonVariant::Standard)
     } else {
-        ("启动", ButtonVariant::Accent)
+        ("启动服务", ButtonVariant::Accent)
     };
     div()
         .flex()
@@ -862,122 +859,108 @@ pub fn status_header(
         .into_any_element()
 }
 
-/// Win11 `NavigationView` (top mode) metrics from
-/// `NavigationView_themeresources.xaml`: a 48px pane holding 40px items, a
-/// 14px `ControlContentThemeFontSize` label in the primary text colour
-/// (SemiBold once selected), the `Subtle` fills on hover / press, and a
-/// 16x3 `NavigationViewSelectionIndicator` with a 2px radius centred under
-/// the selected item.
-///
-/// This is what Win11 Settings itself uses for page tabs. The previous
-/// revision copied `Pivot` (24px SemiLight), which is a phone-scale control
-/// and read as oversized in a 420px panel.
-pub const NAV_PANE_H: f32 = 48.0;
-pub const NAV_ITEM_H: f32 = 40.0;
-pub const NAV_INDICATOR_W: f32 = 16.0;
-const NAV_INDICATOR_H: f32 = 3.0;
-const NAV_INDICATOR_RADIUS: f32 = 2.0;
+/// Shared geometry for the fixed navigation rail and scrolling workspace.
+pub const RAIL_W: f32 = 84.;
+pub const RAIL_INSET: f32 = 10.;
+pub const NAV_ITEM_H: f32 = 62.;
+pub const NAV_STEP: f32 = NAV_ITEM_H + 6.;
+pub const NAV_MARK_H: f32 = 24.;
+pub const WORKSPACE_W: f32 = PANEL_W - RAIL_W;
+pub const HEADER_PAD: f32 = 12.;
 
-/// Width of the tab track: the panel minus the page padding on both sides.
-#[must_use]
-pub const fn nav_track_width() -> f32 {
-    PANEL_W - 2.0 * PAGE_PAD
+fn marker_top(index: u8) -> f32 {
+    HEADER_PAD + f32::from(index) * NAV_STEP + (NAV_ITEM_H - NAV_MARK_H) / 2.
 }
 
-/// Width of one (equal-width) tab.
-#[must_use]
-pub const fn nav_item_width() -> f32 {
-    nav_track_width() / 4.0
-}
-
-/// Left edge of the selection indicator when tab `index` is selected.
-#[must_use]
-pub const fn nav_indicator_left(index: u8) -> f32 {
-    nav_item_width() * index as f32 + (nav_item_width() - NAV_INDICATOR_W) / 2.0
-}
-
-/// The page tabs (互传 / 剪贴板 / 账号 / 设置) as a Win11 top `NavigationView`.
-///
-/// `previous` is the tab selected on the previous render; the indicator
-/// slides from there to `selected`. Pass `selected` on first paint so the
-/// bar does not slide in from nowhere.
-pub fn segmented(
+/// A stable click target per page, with a sliding marker along the outside edge.
+pub fn navigation(
     selected: u8,
     previous: u8,
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
     let on_select = std::rc::Rc::new(on_select);
-
-    let items: Vec<_> = LABELS
-        .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let Ok(index) = u8::try_from(index) else {
-                return div().into_any_element();
-            };
-            let on_select = std::rc::Rc::clone(&on_select);
-            div()
-                .id(SharedString::from(format!("seg-{index}")))
-                .debug_selector(move || format!("seg-{index}"))
-                .w(px(nav_item_width()))
-                .h(px(NAV_ITEM_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(BTN_RADIUS))
-                .cursor_pointer()
-                .hover(move |style| style.bg(argb(p.subtle_hover)))
-                .active(move |style| style.bg(argb(p.subtle_pressed)))
-                .on_click(move |_, window, cx| on_select(index, window, cx))
-                .child(
-                    div()
-                        .text_size(px(BODY.size))
-                        .line_height(px(BODY.line))
-                        .font_weight(if index == selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child((*label).to_owned()),
-                )
-                .into_any_element()
-        })
-        .collect();
-
-    // The bar starts under the previously selected tab and slides under the
-    // newly selected one.
-    let from_x = nav_indicator_left(previous);
-    let to_x = nav_indicator_left(selected);
-    let indicator = div()
+    let tabs = [
+        ("互传", Icon::Transfer),
+        ("剪贴板", Icon::Clipboard),
+        ("账号", Icon::Account),
+        ("设置", Icon::Settings),
+    ];
+    let items = tabs.into_iter().zip(0_u8..).map(|((label, glyph), index)| {
+        let active = index == selected;
+        let tint = if active {
+            p.accent_text
+        } else {
+            p.text_secondary
+        };
+        let on_select = on_select.clone();
+        let hover = if active {
+            p.attention_bg
+        } else {
+            p.subtle_hover
+        };
+        div()
+            .id(SharedString::from(format!("seg-{index}")))
+            .debug_selector(move || format!("seg-{index}"))
+            .w(px(RAIL_W - 2. * RAIL_INSET))
+            .h(px(NAV_ITEM_H))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .rounded(px(CARD_RADIUS))
+            .cursor_pointer()
+            .bg(argb(if active { p.attention_bg } else { p.layer }))
+            .hover(move |style| style.bg(argb(hover)))
+            .active(move |style| style.bg(argb(p.subtle_pressed)))
+            .on_click(move |_, window, cx| on_select(index, window, cx))
+            .child(icon(glyph, 21., tint, false))
+            .child(
+                text(CAPTION)
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(argb(tint))
+                    .child(label),
+            )
+    });
+    let from = marker_top(previous);
+    let to = marker_top(selected);
+    let marker = div()
         .id("seg-indicator")
         .debug_selector(|| "seg-indicator".into())
         .absolute()
-        .bottom(px(NAV_PANE_H - NAV_ITEM_H))
-        .w(px(NAV_INDICATOR_W))
-        .h(px(NAV_INDICATOR_H))
-        .rounded(px(NAV_INDICATOR_RADIUS))
+        .left(px(0.))
+        .w(px(3.))
+        .h(px(NAV_MARK_H))
+        .rounded(px(2.))
         .bg(argb(p.accent))
         .with_animation(
             ("seg-indicator", usize::from(selected)),
             Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |el, delta| el.left(px(from_x + (to_x - from_x) * delta)),
+            move |el, delta| el.top(px(from + (to - from) * delta)),
         );
-
     div()
         .relative()
-        .w(px(nav_track_width()))
-        .h(px(NAV_PANE_H))
+        .flex_shrink_0()
+        .w(px(RAIL_W))
+        .bg(argb(p.layer))
+        .border_r_1()
+        .border_color(argb(p.divider))
         .child(
             div()
-                .w_full()
-                .h(px(NAV_ITEM_H))
+                .pl(px(RAIL_INSET))
+                .pt(px(HEADER_PAD))
                 .flex()
-                .flex_row()
+                .flex_col()
+                .gap(px(NAV_STEP - NAV_ITEM_H))
                 .children(items),
         )
-        .child(indicator)
+        .child(marker)
         .into_any_element()
 }
 
@@ -998,7 +981,12 @@ pub fn section_header(
         .justify_between()
         .gap(px(8.))
         .min_h(px(BTN_H))
-        .child(text(BODY_STRONG).child(title.to_owned()))
+        .child(
+            text(BODY_STRONG)
+                .text_size(px(16.))
+                .line_height(px(22.))
+                .child(title.to_owned()),
+        )
         .child(
             div()
                 .flex()
@@ -1047,7 +1035,12 @@ pub fn hyperlink_button(
         .px(px(8.))
         .rounded(px(BTN_RADIUS))
         .cursor_pointer()
-        .on_click(on_click)
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            if enabled {
+                on_click(event, window, cx);
+            }
+        })
         // Only the fill responds: a hover refinement cannot cascade a new
         // colour into the label's own text run.
         .hover(move |style| style.bg(argb(p.subtle_hover)))
@@ -1243,12 +1236,12 @@ pub fn hover_fill(key: &str, flag: &HoverFlag, colour: u32, radius: f32) -> gpui
     fade_layer(key, flag, colour, None, radius)
 }
 
-/// A Win11 `InfoBadge`: a fully rounded 16px pill in a `SystemFillColor*`
+/// A compact status badge in a `SystemFillColor*`
 /// background with matching 12px SemiBold text.
 pub fn info_badge(text_str: &str, bg: u32, fg: u32) -> gpui::AnyElement {
     div()
-        .h(px(16.))
-        .px(px(4.))
+        .h(px(19.))
+        .px(px(6.))
         .flex_shrink_0()
         .rounded(px(8.))
         .bg(argb(bg))
@@ -1294,7 +1287,7 @@ pub struct PeerCardInfo<'a> {
 
 /// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
 /// `CardStrokeColorDefault` hairline over `LayerFillColorDefault`.
-pub const CARD_RADIUS: f32 = 4.0;
+pub const CARD_RADIUS: f32 = 12.0;
 
 /// One nearby-device card, clickable to send the picked files to it.
 ///
@@ -1339,7 +1332,17 @@ pub fn peer_card(
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .child(icon(Icon::Phone, 20.0, p.text, false))
+        .child(
+            div()
+                .size(px(36.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(10.))
+                .bg(argb(p.attention_bg))
+                .child(icon(device_icon(name), 20., p.accent_text, false)),
+        )
         .child(
             div()
                 .flex_1()
@@ -1352,7 +1355,7 @@ pub fn peer_card(
                     text(CAPTION)
                         .text_ellipsis()
                         .text_color(argb(p.text_secondary))
-                        .child(format!("{did} · {addr}")),
+                        .child(addr.to_owned()),
                 ),
         );
     // The shell carries the chrome, the inner div the padding: the fade layer
@@ -1365,7 +1368,7 @@ pub fn peer_card(
         .rounded(px(CARD_RADIUS))
         .bg(argb(p.layer))
         .border_1()
-        .border_color(argb(p.card_stroke))
+        .border_color(argb(if pinned { p.accent } else { p.card_stroke }))
         .on_hover(hover.1);
     if let Some(on_mirror) = on_mirror {
         header = header.child(ui_mirror_link(did, p, on_mirror));
@@ -1453,12 +1456,16 @@ pub fn peer_card(
                 .flex()
                 .flex_row()
                 .flex_wrap()
+                .justify_between()
                 .items_center()
                 .gap(px(4.))
                 .children(actions),
         );
     }
-    card.on_click(on_click).child(content).into_any_element()
+    if enabled {
+        card = card.on_click(on_click);
+    }
+    card.child(content).into_any_element()
 }
 
 /// The `投屏` link on a device card: a `HyperlinkButton` with the cast glyph.
@@ -1840,12 +1847,12 @@ pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
                         .child(
                             div()
                                 // Absolute, not 100%: see the type comment.
-                                .w(px(PANEL_W))
+                                .w(px(WORKSPACE_W))
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
-                                .pt(px(4.))
+                                .gap(px(7.))
+                                .pt(px(6.))
                                 .pb(px(PAGE_PAD))
                                 .px(px(PAGE_PAD))
                                 .children(children),
@@ -1915,11 +1922,11 @@ pub fn send_box(
             .flex_col()
             .items_center()
             .gap(px(6.))
-            .child(icon(Icon::ArrowUpload, 20.0, p.text_secondary, false))
+            .child(icon(Icon::ArrowUpload, 22.0, p.accent_text, false))
             .child(
-                text(BODY)
-                    .text_color(argb(p.text_secondary))
-                    .child("拖拽文件到这里，或点击选择文件"),
+                text(BODY_STRONG)
+                    .text_color(argb(p.accent_text))
+                    .child("拖入文件，或点击选择文件"),
             )
             .into_any_element()
     } else {
@@ -1966,8 +1973,8 @@ pub fn send_box(
         .relative()
         .w_full()
         .min_h(px(84.))
-        .rounded(px(BTN_RADIUS))
-        .bg(argb(p.control_alt))
+        .rounded(px(CARD_RADIUS))
+        .bg(argb(p.attention_bg))
         .cursor_pointer()
         .on_hover(on_hover)
         .on_click(pick)
@@ -1985,24 +1992,24 @@ pub fn send_box(
                 .debug_selector(|| "send-box-outline".into())
                 .absolute()
                 .size_full()
-                .rounded(px(BTN_RADIUS))
+                .rounded(px(CARD_RADIUS))
                 .border_1()
                 .border_dashed()
-                .border_color(argb(p.control_strong_stroke)),
+                .border_color(argb(accent_tint(0x75))),
         )
         .child(fade_layer(
             "send-box-hover",
             hover,
             accent_tint(0x12),
             Some(p.accent),
-            BTN_RADIUS,
+            CARD_RADIUS,
         ))
         .child(fade_layer(
             "send-box-drag",
             drag_over,
             accent_tint(0x29),
             Some(p.accent),
-            BTN_RADIUS,
+            CARD_RADIUS,
         ))
         .child(
             div()
@@ -2098,6 +2105,7 @@ pub fn clipboard_log_row(
     detail: &str,
     row_key: &str,
     p: &Palette,
+    copy_action: Option<gpui::AnyElement>,
 ) -> gpui::AnyElement {
     let (circle_bg, glyph_fg, glyph) = if inbound {
         (p.success_bg, p.success, Icon::ArrowDownload)
@@ -2146,6 +2154,7 @@ pub fn clipboard_log_row(
                         .child(detail.to_owned()),
                 ),
         )
+        .children(copy_action)
         .into_any_element()
 }
 
@@ -2192,7 +2201,7 @@ pub fn text_field(value: &str, p: &Palette) -> gpui::AnyElement {
 }
 
 /// A Win11 `Card` (`Card.xaml`): `LayerFillColorDefault` fill,
-/// `CardStrokeColorDefault` outline, 4px radius and 16px padding — the
+/// `CardStrokeColorDefault` outline, 12px radius and 16px padding — the
 /// container every settings group on this page is built from.
 pub fn card(
     key: &'static str,
@@ -2246,7 +2255,7 @@ impl Severity {
     }
 }
 
-/// A WinUI `InfoBar` (`InfoBar.xaml`): 48px minimum height, the 4px
+/// A WinUI `InfoBar` (`InfoBar.xaml`): 48px minimum height, the shared
 /// `ControlCornerRadius`, the `SystemFillColor*Background` tint with a
 /// `CardStrokeColorDefault` outline, a 16px severity circle whose glyph is
 /// the inverse text colour 14px after the 16px left inset, a `BodyStrong`
@@ -2331,7 +2340,7 @@ pub fn info_bar(
 
 /// Bottom status bar as a WinUI compact footer / `CommandBar` strip: a 36px
 /// `SolidBackgroundFillColorSecondary` band separated by `DividerStrokeColorDefault`,
-/// holding 28px subtle items (14px icon + 12px `Caption` label, 4px radius)
+/// holding 28px subtle items (14px icon + 12px `Caption` label, 7px radius)
 /// and a 1x14 `DividerStrokeColorDefault` vertical separator between version
 /// and the quit icon button.
 pub fn status_bar(
@@ -2434,6 +2443,10 @@ fn status_bar_item(
 /// or selected control, which is the Fluent convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Transfer,
+    Clipboard,
+    Account,
+    Settings,
     /// A tick, for checked boxes and success states.
     Checkmark,
     /// Power, for quitting.
@@ -2446,6 +2459,8 @@ pub enum Icon {
     Dismiss,
     /// A phone, for a discovered device.
     Phone,
+    Computer,
+    Tablet,
     /// An up arrow, for sending.
     ArrowUpload,
     /// A down arrow, for receiving.
@@ -2458,6 +2473,32 @@ pub enum Icon {
     Warning,
     /// A screen casting to a display, for mirroring the phone.
     Cast,
+}
+
+/// Display-only fallback for advertisements with a name but no model.
+/// Never use it to determine protocol capabilities or account membership.
+pub fn device_icon(name: &str) -> Icon {
+    let name = name.trim();
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("book")
+        || lower.contains("thinkpad")
+        || lower.contains("laptop")
+        || lower.contains("电脑")
+        || lower.contains("笔记本")
+        || lower.contains("windows")
+        || name == "小米设备"
+    {
+        Icon::Computer
+    } else if lower.contains("pad") || lower.contains("tablet") || name.contains("平板") {
+        Icon::Tablet
+    } else if mc_core::peers::xiaomi_model(name).is_some()
+        || name.contains("手机")
+        || lower.contains("phone")
+    {
+        Icon::Phone
+    } else {
+        Icon::Computer
+    }
 }
 
 impl Icon {
@@ -2475,6 +2516,8 @@ impl Icon {
             (Self::ArrowClockwise, _) => "icons/arrow-clockwise-regular.svg",
             (Self::Dismiss, false) => "icons/dismiss-regular.svg",
             (Self::Dismiss, true) => "icons/dismiss-filled.svg",
+            (Self::Computer, _) => "icons/computer.svg",
+            (Self::Tablet, _) => "icons/tablet.svg",
             (Self::Phone, false) => "icons/phone-regular.svg",
             (Self::Phone, true) => "icons/phone-filled.svg",
             (Self::ArrowUpload, false) => "icons/arrow-upload-regular.svg",
@@ -2483,6 +2526,10 @@ impl Icon {
             (Self::FolderOpen, _) => "icons/folder-open-regular.svg",
             (Self::History, _) => "icons/history-regular.svg",
             (Self::Warning, _) => "icons/warning-regular.svg",
+            (Self::Transfer, _) => "icons/nav-transfer.svg",
+            (Self::Clipboard, _) => "icons/nav-clipboard.svg",
+            (Self::Account, _) => "icons/nav-account.svg",
+            (Self::Settings, _) => "icons/nav-settings.svg",
             (Self::Cast, _) => "icons/cast-regular.svg",
         }
     }
@@ -2573,7 +2620,7 @@ mod tests {
 
     #[test]
     fn argb_reads_text_primary_as_near_black() {
-        // TextFillColorPrimary (light) is #E4000000.
+        // TextFillColorPrimary (light) is #FF19253A.
         let c = argb(0xE400_0000);
         assert!(c.r < 1e-6 && c.g < 1e-6 && c.b < 1e-6);
         assert!((c.a - 0xE4 as f32 / 255.0).abs() < 1e-6, "alpha {}", c.a);
@@ -2625,17 +2672,16 @@ mod tests {
         }
     }
 
-    /// The status tints are the opaque WinUI `SystemFillColor*Background`
-    /// values, not alpha-blended guesses.
+    /// Keep the status surfaces opaque in both themes.
     #[test]
-    fn status_tints_are_the_winui_values() {
+    fn status_tints_match_the_panel_palette() {
         let light = palette(WindowAppearance::Light);
-        assert_eq!(light.success_bg, 0xFFDF_F6DD);
+        assert_eq!(light.success_bg, 0xFFDE_F7EB);
         assert_eq!(light.critical_bg, 0xFFFD_E7E9);
         assert_eq!(light.caution_bg, 0xFFFF_F4CE);
-        assert_eq!(light.attention, 0xFF00_78D4);
+        assert_eq!(light.attention, 0xFF25_63DB);
         let dark = palette(WindowAppearance::Dark);
-        assert_eq!(dark.success_bg, 0xFF39_3D1B);
+        assert_eq!(dark.success_bg, 0xFF16_3E37);
         assert_eq!(dark.critical_bg, 0xFF44_2726);
         assert_eq!(dark.caution_bg, 0xFF43_3519);
     }
@@ -2649,24 +2695,37 @@ mod tests {
         assert_eq!((BODY_STRONG.size, BODY_STRONG.line), (14.0, 20.0));
         assert_eq!(BODY_STRONG.weight, FontWeight::SEMIBOLD);
         assert_eq!((SUBTITLE.size, SUBTITLE.line), (20.0, 28.0));
-        assert_eq!(NAV_PANE_H, 48.0);
-        assert_eq!(NAV_ITEM_H, 40.0);
-        assert_eq!((NAV_INDICATOR_W, NAV_INDICATOR_H), (16.0, 3.0));
     }
 
-    /// The selection indicator is centred under whichever tab is selected
-    /// and never leaves the track.
     #[test]
-    fn navigation_indicator_stays_under_its_tab() {
-        assert_eq!(nav_track_width(), PANEL_W - 2.0 * PAGE_PAD);
-        let item = nav_item_width();
+    fn unknown_model_uses_computer_icon() {
+        for name in [
+            "EMM",
+            "emm",
+            "小米设备",
+            "",
+            "MS-7D42",
+            "Redmi Book Pro",
+            "ThinkPad",
+        ] {
+            assert_eq!(device_icon(name), Icon::Computer);
+        }
+        assert_eq!(device_icon("Redmi K70 Pro"), Icon::Phone);
+        assert_eq!(device_icon("Xiaomi Pad 6 Pro"), Icon::Tablet);
+    }
+    #[test]
+    fn panel_fits_short_work_areas() {
+        assert_eq!(panel_height(720.), PANEL_H);
+        assert_eq!(panel_height(576.), 552.);
+        assert_eq!(panel_height(504.), PANEL_MIN_H);
+    }
+
+    #[test]
+    fn navigation_marker_stays_inside_each_item() {
         for index in 0_u8..4 {
-            let left = nav_indicator_left(index);
-            assert_eq!(
-                left,
-                item * f32::from(index) + (item - NAV_INDICATOR_W) / 2.0
-            );
-            assert!(left >= 0.0 && left + NAV_INDICATOR_W <= nav_track_width());
+            let top = HEADER_PAD + f32::from(index) * NAV_STEP;
+            assert_eq!(marker_top(index) + NAV_MARK_H / 2., top + NAV_ITEM_H / 2.);
+            assert!(top + NAV_ITEM_H < PANEL_H - STATUS_BAR_H - TITLEBAR_H);
         }
     }
 

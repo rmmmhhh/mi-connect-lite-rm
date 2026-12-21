@@ -426,12 +426,6 @@ impl Render for TextInput {
         let p = ui::palette(window.appearance());
         let focused = self.focus_handle.is_focused(window);
         let border = if focused { p.accent } else { p.control_stroke };
-        let bottom_accent = if focused {
-            p.accent
-        } else {
-            p.control_strong_stroke
-        };
-
         let content = if self.value.is_empty() {
             div()
                 .flex()
@@ -492,12 +486,10 @@ impl Render for TextInput {
             .h(px(32.))
             .w_full()
             .px(px(10.))
-            .rounded(px(4.))
-            .bg(argb(p.control))
+            .rounded(px(7.))
+            .bg(argb(p.layer))
             .border_1()
             .border_color(argb(border))
-            .border_b_2()
-            .border_color(argb(bottom_accent))
             .flex()
             .items_center()
             .overflow_hidden()

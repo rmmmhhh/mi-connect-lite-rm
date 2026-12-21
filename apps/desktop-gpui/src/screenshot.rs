@@ -25,7 +25,15 @@ static NEXT_TAB: AtomicU8 = AtomicU8::new(u8::MAX);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Output file stem per tab, in tab order.
-const NAMES: [&str; 4] = ["share", "clipboard", "account", "settings"];
+const NAMES: [&str; 7] = [
+    "share",
+    "clipboard",
+    "account",
+    "settings",
+    "notification-apps",
+    "account-dark",
+    "send-to",
+];
 
 /// The tab the capture thread wants staged next, if any.
 pub fn take_tab_request() -> Option<u8> {
@@ -100,7 +108,7 @@ unsafe fn park_off_screen(hwnd: windows::Win32::Foundation::HWND) {
     };
     let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
     let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let width = (PANEL_W * scale) as i32;
+    let width = (PANEL_W.max(840.) * scale) as i32;
     // 64 physical px of margin so no shadow touches the first monitor.
     unsafe {
         let _ = SetWindowPos(

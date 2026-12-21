@@ -14,6 +14,7 @@ mod autostart;
 mod ble;
 mod camera;
 mod drop_shelf;
+mod explorer;
 mod input;
 mod logger;
 mod login;
@@ -87,6 +88,12 @@ impl gpui::AssetSource for Icons {
             }
             "icons/history-regular.svg" => include_bytes!("../assets/icons/history-regular.svg"),
             "icons/warning-regular.svg" => include_bytes!("../assets/icons/warning-regular.svg"),
+            "icons/nav-transfer.svg" => include_bytes!("../assets/icons/nav-transfer.svg"),
+            "icons/nav-clipboard.svg" => include_bytes!("../assets/icons/nav-clipboard.svg"),
+            "icons/nav-account.svg" => include_bytes!("../assets/icons/nav-account.svg"),
+            "icons/nav-settings.svg" => include_bytes!("../assets/icons/nav-settings.svg"),
+            "icons/computer.svg" => include_bytes!("../assets/icons/computer.svg"),
+            "icons/tablet.svg" => include_bytes!("../assets/icons/tablet.svg"),
             "icons/cast-regular.svg" => include_bytes!("../assets/icons/cast-regular.svg"),
             _ => return Ok(None),
         };
@@ -148,12 +155,23 @@ fn main() {
     // Documentation screenshots: park the panel off-screen, stage it, capture,
     // quit. Skips the single-instance check (the resident instance may be
     // running), the tray and the receiver, and never activates the window.
-    let screenshot_dir = screenshot::parse_args(std::env::args());
+    let incoming = explorer::arguments(std::env::args_os());
+    let screenshot_dir = if incoming.is_none() {
+        screenshot::parse_args(std::env::args())
+    } else {
+        None
+    };
     if screenshot_dir.is_some() {
         app::disable_service_for_screenshots();
     } else if SingleInstance::acquire().is_none() {
         // Second instance: tell the resident one to open its panel and leave.
-        tray::show_resident_panel();
+        if let Some(paths) = incoming {
+            if !explorer::forward(&paths) {
+                explorer::unavailable();
+            }
+        } else {
+            tray::show_resident_panel();
+        }
         return;
     } else if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
         // An old build stored credentials next to the executable (or another
@@ -164,6 +182,12 @@ fn main() {
             "WARN",
             &format!("旧版账号凭据迁移失败：{error}；需要在登录页重新扫码登录"),
         );
+    }
+
+    if let Some(paths) = incoming
+        && !explorer::enqueue(paths)
+    {
+        explorer::unavailable();
     }
 
     // Windows 11 requires an explicit AUMID before any toast can be shown.
@@ -177,22 +201,25 @@ fn main() {
     // An unpackaged Win32 app must also publish its AUMID in the registry or
     // Windows silently discards WinRT toasts (Settings → Notifications shows
     // no entry either). Creating the per-user key needs no elevation.
-    tray::register_app_identity();
+    if screenshot_dir.is_none() {
+        tray::register_app_identity();
+    }
 
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
             // Create the panel already at its resting place (bottom-right of the
             // work area) so the very first show does not jump across the screen.
-            let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
+            let (panel_x, panel_y, panel_h) =
+                tray::panel_geometry_dips().unwrap_or((200.0, 200.0, ui::PANEL_H));
             let bounds = Bounds::new(
                 point(px(panel_x), px(panel_y)),
-                size(px(ui::PANEL_W), px(ui::PANEL_H)),
+                size(px(ui::PANEL_W), px(panel_h)),
             );
             let panel = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(360.), px(520.))),
+                    window_min_size: Some(size(px(ui::PANEL_W), px(ui::PANEL_MIN_H))),
                     is_resizable: false,
                     show: false,
                     kind: WindowKind::PopUp,
@@ -323,6 +350,8 @@ mod asset_tests {
             Icon::ArrowClockwise,
             Icon::Dismiss,
             Icon::Phone,
+            Icon::Computer,
+            Icon::Tablet,
             Icon::ArrowUpload,
             Icon::ArrowDownload,
             Icon::FolderOpen,

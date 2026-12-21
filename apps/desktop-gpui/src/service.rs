@@ -108,6 +108,8 @@ pub enum ServiceEvent {
         content: String,
         /// Verification code extracted from the text, when present.
         verify_code: Option<String>,
+        /// Result of the worker's local-only write, if attempted.
+        verify_code_copied: Option<bool>,
     },
     /// Remote phone requested `MiTrustService` biometric bind or unlock signing.
     TrustAuthRequest {
@@ -122,6 +124,7 @@ pub enum ServiceEvent {
     },
     /// The notification subscription state changed.
     NotificationSync {
+        peer_did: String,
         /// Lifecycle state: `disabled`, `waiting_mesh`, `subscribing`,
         /// `awaiting_phone_permission`, `switch_off`, `active` or `error`.
         state: String,
@@ -130,7 +133,7 @@ pub enum ServiceEvent {
         /// Optional detail / error message.
         message: String,
     },
-    /// A remote clipboard update was applied to the local pasteboard.
+    /// A remote clipboard update arrived.
     ClipboardReceived {
         /// Source device short id.
         source_did: String,
@@ -138,6 +141,10 @@ pub enum ServiceEvent {
         preview: String,
         /// Total Unicode scalar count of the received text.
         char_count: usize,
+        /// Full text for the copy action.
+        text: String,
+        /// Whether the OS clipboard write succeeded.
+        applied: bool,
     },
     /// A local clipboard update was pushed to a connected peer.
     ClipboardSent {
@@ -309,15 +316,15 @@ impl Service {
     ///
     /// Returns `Ok(true)` when a new worker was spawned, `Ok(false)` when one
     /// is already running, or an error when the identity or thread setup fails.
-    pub fn start(
-        &mut self,
-        name: &str,
-        inbox: PathBuf,
-        clipboard: bool,
-        port: u16,
-        notification_sync: bool,
-        use_account: bool,
-    ) -> Result<bool, String> {
+    pub fn start(&mut self, settings: &crate::settings::Settings) -> Result<bool, String> {
+        let name = settings.device_name.as_str();
+        let inbox = settings.inbox_dir();
+        let clipboard = settings.clipboard;
+        let port = settings.listen_port;
+        let notification_sync = settings.notification_sync;
+        let notification_sources = settings.notification_sources.clone();
+        let profiles = settings.notification_profiles.clone();
+        let use_account = settings.use_account;
         self.reap_finished_worker();
         if self.is_running() {
             return Ok(false);
@@ -353,6 +360,9 @@ impl Service {
 
         let inbox_dir = inbox;
         let (command_tx, command_rx) = std::sync::mpsc::channel();
+        // Apply the saved filter before the worker processes its first packet.
+        let _ = command_tx.send(ServiceCommand::SetNotificationProfiles(profiles));
+        let _ = command_tx.send(ServiceCommand::SetNotificationSources(notification_sources));
         let join = thread::Builder::new()
             .name("mcl-native-serve".to_owned())
             .spawn(move || {
@@ -453,10 +463,19 @@ impl Service {
         self.send_command(ServiceCommand::SetNotificationSync { enabled })
     }
 
-    /// Asks the running receiver to re-read `notification-apps.json`
-    /// (unsubscribing removed packages, subscribing new ones).
-    pub fn reload_notification_config(&self) -> bool {
-        self.send_command(ServiceCommand::ReloadNotificationConfig)
+    pub fn set_notification_sources(
+        &self,
+        sources: mc_core::notification::NotificationSources,
+    ) -> bool {
+        self.send_command(ServiceCommand::SetNotificationSources(sources))
+    }
+
+    /// Update subscriptions for changed devices only.
+    pub fn set_notification_profiles(
+        &self,
+        profiles: mc_core::notification::NotificationProfiles,
+    ) -> bool {
+        self.send_command(ServiceCommand::SetNotificationProfiles(profiles))
     }
 
     /// Returns a lightweight handle that outlives a receiver restart and
@@ -472,6 +491,12 @@ impl Service {
     /// `peer`; this is the transport used by both clipboard and notification sync.
     pub fn connect_mesh(&self, peer: std::net::SocketAddr) -> bool {
         self.send_command(ServiceCommand::ConnectMesh(peer))
+    }
+
+    pub fn mesh_snapshot(&self) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send_command(ServiceCommand::ListSyncedMeshes(tx))
+            .then_some(rx)
     }
 
     /// Asks the running receiver to close any proactive `00150323` mesh connection.
@@ -554,6 +579,11 @@ impl Service {
     /// Discovery needs the device id, so it is a no-op while the receiver is
     /// stopped. Refuses to start when another round is already running.
     pub fn discover(&mut self) -> bool {
+        self.discover_excluding(Default::default())
+    }
+
+    /// Do not open a second probe to a live clipboard peer.
+    pub fn discover_excluding(&mut self, connected: std::collections::BTreeSet<String>) -> bool {
         let Some((Some(identity), _)) = Some(self.identity.clone()) else {
             return false;
         };
@@ -612,9 +642,40 @@ impl Service {
                     let _ = native_send::write_cached_peers(&cache_path, &cached);
                 }
                 let local_did = identity.to_text();
-                let plan = plan_probes(&mdns_peers, ble_hints, &cached, Some(&local_did), non_zero);
+                let hints = ble_hints
+                    .into_iter()
+                    .filter(|hint| !connected.contains(&hint.did.to_ascii_uppercase()))
+                    .collect();
+                let inactive: Vec<_> = cached
+                    .iter()
+                    .filter(|p| !connected.contains(&p.did.to_ascii_uppercase()))
+                    .cloned()
+                    .collect();
+                let plan = plan_probes(&mdns_peers, hints, &inactive, Some(&local_did), non_zero);
 
                 let mut fresh: Vec<DiscoveredPeer> = mdns_peers;
+                mc_core::peers::resolve_names(&mut fresh, &cached);
+                // A custom nickname may mask the model. Only ask a same-account
+                // endpoint for the standard Hello when its advert has no model.
+                let unnamed: Vec<_> = fresh
+                    .iter()
+                    .filter(|p| {
+                        p.same_account
+                            && !connected.contains(&p.did.to_ascii_uppercase())
+                            && mc_core::peers::xiaomi_model(&p.name).is_none()
+                    })
+                    .map(|p| format!("{}:{}", p.ip, p.port))
+                    .collect();
+                if !unnamed.is_empty() {
+                    let (names, _) = native_send::probe_peers_batch(
+                        identity,
+                        &device_name,
+                        &unnamed,
+                        non_zero,
+                        Duration::from_millis(950),
+                    );
+                    mc_core::peers::resolve_names(&mut fresh, &names);
+                }
                 if !plan.targets.is_empty() {
                     let (probed, _failures) = native_send::probe_peers_batch(
                         identity,
@@ -623,7 +684,17 @@ impl Service {
                         non_zero,
                         Duration::from_millis(1800),
                     );
-                    fresh.extend(probed);
+                    for peer in probed {
+                        if let Some(found) = fresh
+                            .iter_mut()
+                            .find(|p| p.did.eq_ignore_ascii_case(&peer.did))
+                        {
+                            mc_core::peers::resolve_names(std::slice::from_mut(found), &[peer]);
+                        } else {
+                            fresh.push(peer);
+                        }
+                    }
+                    mc_core::peers::resolve_names(&mut fresh, &cached);
                 }
 
                 if !fresh.is_empty() {
@@ -703,7 +774,10 @@ impl Service {
                     non_zero,
                     Duration::from_secs(3),
                 ) {
-                    Ok(peer) => {
+                    Ok(mut peer) => {
+                        let cache =
+                            native_send::load_cached_peers(&native_send::default_peer_cache_path());
+                        mc_core::peers::resolve_names(std::slice::from_mut(&mut peer), &cache);
                         let _ = native_send::save_cached_peers(
                             &native_send::default_peer_cache_path(),
                             std::slice::from_ref(&peer),
@@ -891,11 +965,24 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             source_did,
             preview,
             char_count,
-            ..
+            text,
         } => ServiceEvent::ClipboardReceived {
             source_did,
             preview,
             char_count,
+            text,
+            applied: true,
+        },
+        NativeEvent::ClipboardWriteFailed {
+            source_did,
+            preview,
+            text,
+        } => ServiceEvent::ClipboardReceived {
+            source_did,
+            preview,
+            char_count: text.chars().count(),
+            text,
+            applied: false,
         },
         NativeEvent::ClipboardSent {
             sequence,
@@ -915,6 +1002,7 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             title,
             content,
             verify_code,
+            verify_code_copied,
             ..
         } => ServiceEvent::PhoneNotification {
             peer_did,
@@ -925,6 +1013,7 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             title,
             content,
             verify_code,
+            verify_code_copied,
         },
         NativeEvent::TrustAuthRequest {
             request_id,
@@ -938,11 +1027,13 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             payload_hex,
         },
         NativeEvent::NotificationSyncStateChanged {
+            peer_did,
             state,
             subscribed_count,
             message,
             ..
         } => ServiceEvent::NotificationSync {
+            peer_did,
             state,
             subscribed_count,
             message,
@@ -970,7 +1061,11 @@ mod tests {
                 source_did,
                 preview,
                 char_count,
+                text,
+                applied,
             } => {
+                assert!(applied);
+                assert_eq!(text, preview);
                 assert_eq!(source_did, "28DD5FF0");
                 assert_eq!(preview, "手机复制的文本");
                 assert_eq!(char_count, 7);

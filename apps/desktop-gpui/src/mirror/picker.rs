@@ -233,13 +233,17 @@ impl Render for AppPickerView {
                         .w_full()
                         .px(px(10.))
                         .py(px(8.))
-                        .rounded(px(10.))
+                        .rounded(px(ui::CARD_RADIUS))
+                        .flex_shrink_0()
+                        .bg(argb(p.layer))
+                        .border_1()
+                        .border_color(argb(p.card_stroke))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(10.))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(argb(p.control_hover)))
+                        .hover(move |style| style.bg(argb(p.attention_bg)))
                         .child(
                             div()
                                 .w(px(32.))
@@ -297,7 +301,7 @@ impl Render for AppPickerView {
                 .track_scroll(&self.list_scroll)
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(7.))
                 .children(rows)
                 .into_any_element()
         };
@@ -356,7 +360,7 @@ impl Render for AppPickerView {
                         div()
                             .text_size(px(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("最近使用的手机应用"),
+                            .child("最近使用的应用"),
                     )
                     .child(refresh),
             )

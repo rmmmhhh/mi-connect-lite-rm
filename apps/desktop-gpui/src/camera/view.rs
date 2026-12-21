@@ -329,13 +329,13 @@ fn bar_button(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
-    let bg: u32 = if active { 0xFF0078D4 } else { 0xFF2D2D2D };
-    let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF3A3A3A };
+    let bg: u32 = if active { 0xFF2563DB } else { 0xFF29354A };
+    let hover: u32 = if active { 0xFF3775ED } else { 0xFF384865 };
     div()
         .id(id)
         .px(px(10.))
         .h(px(28.))
-        .rounded(px(4.))
+        .rounded(px(7.))
         .bg(rgba(bg.rotate_left(8)))
         .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
         .flex()
@@ -625,7 +625,7 @@ impl Render for CameraView {
                     .w_full()
                     .px(px(12.))
                     .py(px(4.))
-                    .bg(rgba(0x1C1C1CFF))
+                    .bg(rgba(0x202938FF))
                     .text_size(px(12.))
                     .text_color(rgba(0xA8D5FFFF))
                     .child(hint.clone())
@@ -635,9 +635,9 @@ impl Render for CameraView {
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
-                    .bg(rgba(0x181818FF))
+                    .bg(rgba(0x191F2BFF))
                     .border_t_1()
-                    .border_color(rgba(0x2E2E2EFF))
+                    .border_color(rgba(0x313D50FF))
                     .flex()
                     .flex_row()
                     .flex_wrap()

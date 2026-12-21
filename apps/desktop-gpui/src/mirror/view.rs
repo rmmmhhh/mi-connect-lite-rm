@@ -1923,8 +1923,8 @@ fn tool_btn(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let bg: u32 = if active { 0xFF0078D4 } else { 0xFF282828 };
-    let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF383838 };
+    let bg: u32 = if active { 0xFF2563DB } else { 0xFF29354A };
+    let hover: u32 = if active { 0xFF3775ED } else { 0xFF384865 };
     let id = id.into();
     let debug_id = id.clone();
     div()
@@ -1932,7 +1932,7 @@ fn tool_btn(
         .debug_selector(move || debug_id.into())
         .px(px(8.))
         .h(px(24.))
-        .rounded(px(4.))
+        .rounded(px(7.))
         .bg(rgba(bg.rotate_left(8)))
         .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
         .flex()
@@ -1979,7 +1979,7 @@ fn dock_btn(
         .flex_1()
         .min_w(px(0.))
         .h(px(32.))
-        .rounded(px(16.))
+        .rounded(px(9.))
         .bg(rgba(bg))
         .hover(move |s| s.bg(rgba(hover)))
         .flex()
@@ -2429,9 +2429,9 @@ impl Render for MirrorView {
                 .right(px(12.))
                 .p(px(12.))
                 .rounded(px(8.))
-                .bg(rgba(0x222222F2))
+                .bg(rgba(0x202938F5))
                 .border_1()
-                .border_color(rgba(0x404040FF))
+                .border_color(rgba(0x384865FF))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -2533,15 +2533,15 @@ impl Render for MirrorView {
                     .debug_selector(|| "mirror-nav-bar".into())
                     .w_full()
                     .h(px(38.))
-                    .rounded(px(19.))
-                    .bg(rgba(0x2B2D31F2))
+                    .rounded(px(12.))
+                    .bg(rgba(0x202938F5))
                     .border_1()
                     .border_color(rgba(0xFFFFFF1F))
-                    .px(px(10.))
+                    .px(px(4.))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .children(dock_items),
             );
 

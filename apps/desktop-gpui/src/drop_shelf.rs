@@ -95,22 +95,25 @@ fn text(
 impl Render for DropShelfView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(window.appearance());
-        let (peers, discovering, running) = {
+        let (peer, missing, discovering, running) = {
             let root = self.root.read(_cx);
             (
-                root.shelf_peers(),
+                root.quick_target().cloned(),
+                root.missing_target(),
                 root.shelf_discovering(),
                 root.shelf_is_running(),
             )
         };
 
-        let target = if let Some(peer) = peers.first() {
+        let target = if missing {
+            "首选设备不在附近，请打开面板切换设备".to_owned()
+        } else if let Some(peer) = peer {
             let tag = if peer.same_account {
                 "同账号免确认"
             } else {
                 "局域网直连"
             };
-            format!("发送到 {} · {tag}", peer.name)
+            format!("{} · {tag} · {}", peer.name, peer.ip)
         } else if discovering {
             "正在查找附近的小米设备…".to_owned()
         } else if !running {
@@ -136,7 +139,9 @@ impl Render for DropShelfView {
                     false,
                 ))
                 .child(text(
-                    if self.drag_over {
+                    if missing {
+                        "快传已暂停"
+                    } else if self.drag_over {
                         "松开立即发送"
                     } else {
                         "拖放文件到这里"
@@ -150,7 +155,11 @@ impl Render for DropShelfView {
                     }),
                 ))
                 .child(text(
-                    "支持多个文件或文件夹，松开后自动发送到附近设备",
+                    if missing {
+                        "打开主面板，选择另一台设备"
+                    } else {
+                        "支持多个文件或文件夹，松开后发送到上方设备"
+                    },
                     12.0,
                     FontWeight::NORMAL,
                     argb(p.text_secondary),
@@ -204,7 +213,11 @@ impl Render for DropShelfView {
                 argb(p.text),
             )))
             .child(text(
-                "松开鼠标即可发送",
+                if missing {
+                    "请切换设备"
+                } else {
+                    "松开鼠标即可发送"
+                },
                 12.0,
                 FontWeight::NORMAL,
                 argb(p.text_tertiary),
@@ -224,14 +237,14 @@ impl Render for DropShelfView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(ui::CARD_RADIUS))
             .border_1()
             .border_dashed()
             .border_color(argb(border))
             .bg(argb(if self.drag_over {
-                p.control_hover
+                p.attention_bg
             } else {
-                p.control_alt
+                p.layer
             }))
             .on_drag_move(_cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
@@ -255,17 +268,24 @@ impl Render for DropShelfView {
             .flex_col()
             .gap(px(6.))
             .p(px(14.))
-            .rounded(px(10.))
+            .rounded(px(14.))
             .bg(argb(p.bg))
             .border_1()
             .border_color(argb(p.card_stroke))
             .child(header)
-            .child(text(
-                target,
-                12.0,
-                FontWeight::NORMAL,
-                argb(p.text_secondary),
-            ))
+            .child(
+                text(
+                    target,
+                    12.0,
+                    FontWeight::NORMAL,
+                    argb(if missing {
+                        p.critical
+                    } else {
+                        p.text_secondary
+                    }),
+                )
+                .text_ellipsis(),
+            )
             .child(drop_area)
     }
 }

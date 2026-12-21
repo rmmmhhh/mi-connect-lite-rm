@@ -77,15 +77,13 @@ if ($Release) {
 Set-Location $PSScriptRoot
 
 # --- Build ---
-# A running instance locks the exe; stop it before relinking.
-Get-Process MiConnectLite, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 300
+
 $profileArg = if ($Release) { "--release" } else { "" }
 if ($Test) {
-    cmd /c "cargo test --locked --features headless-tests $profileArg 2>&1" | Select-Object -Last 20
+    cmd /c "cargo test --locked --features headless-tests $profileArg --config profile.release.package.gpui.debug-assertions=true --config profile.release.package.gpui-macros.debug-assertions=true --config profile.release.package.gpui.opt-level=0 --config profile.release.package.mcl-desktop-gpui.opt-level=0 2>&1"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
+cmd /c "cargo build --locked $profileArg 2>&1"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dir = if ($Release) { "release" } else { "debug" }

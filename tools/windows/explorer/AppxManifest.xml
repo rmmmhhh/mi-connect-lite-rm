@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+    xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+    xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap com desktop4 desktop5 rescap">
+  <Identity Name="MiConnectLite.LocalExplorer" Publisher="CN=MiConnectLiteLocal, OID.2.25.311729368913984317654407730594956997722=1" Version="1.0.1.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>MiConnectLite 资源管理器扩展</DisplayName>
+    <PublisherDisplayName>MiConnectLite 本地构建</PublisherDisplayName>
+    <Logo>Logo.png</Logo>
+  </Properties>
+  <Resources><Resource Language="zh-CN"/></Resources>
+  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
+  <Applications>
+    <Application Id="SendToPhone" Executable="Share.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="发送到手机" Description="使用 MiConnectLite 选择小米设备"
+          Square44x44Logo="Small.png" Square150x150Logo="Tile.png" BackgroundColor="transparent" AppListEntry="none"/>
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer><com:SurrogateServer DisplayName="MiConnectLite">
+            <com:Class Id="DB2B7C28-F3F3-44C3-869B-A56F545AE19C" Path="Command.dll" ThreadingModel="STA"/>
+          </com:SurrogateServer></com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop4:ItemType Type="*"><desktop4:Verb Id="SendToPhone" Clsid="DB2B7C28-F3F3-44C3-869B-A56F545AE19C"/></desktop4:ItemType>
+            <desktop5:ItemType Type="Directory"><desktop5:Verb Id="SendFolderToPhone" Clsid="DB2B7C28-F3F3-44C3-869B-A56F545AE19C"/></desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <uap:Extension Category="windows.shareTarget">
+          <uap:ShareTarget Description="使用 MiConnectLite 发送到手机">
+            <uap:SupportedFileTypes><uap:SupportsAnyFileType/></uap:SupportedFileTypes>
+            <uap:DataFormat>StorageItems</uap:DataFormat>
+          </uap:ShareTarget>
+        </uap:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+</Package>

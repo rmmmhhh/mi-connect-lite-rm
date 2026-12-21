@@ -491,6 +491,13 @@ fn tray_thread(icon_path: PathBuf) {
             return;
         }
         eprintln!("[tray] 图标已注册");
+        mc_clipboard::pasteboard::WindowsPasteboard::set_replay_owner_filter(|raw| {
+            crate::explorer::window_process(HWND(raw as _)).is_some_and(|(_, path)| {
+                path.file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("oink.exe"))
+            })
+        });
+        mc_clipboard::pasteboard::WindowsPasteboard::set_owner_window(hwnd.0 as isize);
         TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
         // The tray thread owns a message loop, which a low-level mouse hook
@@ -506,6 +513,7 @@ fn tray_thread(icon_path: PathBuf) {
             DispatchMessageW(&msg);
         }
 
+        mc_clipboard::pasteboard::WindowsPasteboard::set_owner_window(0);
         if let Some(hook) = mouse_hook {
             let _ = UnhookWindowsHookEx(hook);
         }
@@ -521,6 +529,10 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA {
+        // SAFETY: called synchronously inside the tray window procedure.
+        return LRESULT(unsafe { crate::explorer::receive(lparam) });
+    }
     if msg == WM_SHELF_SHOW {
         SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
@@ -903,6 +915,45 @@ pub fn activate_panel_window() {
     }
 }
 
+/// Windows can inherit SW_HIDE from a background launcher for the first
+/// top-level window. Show only the picker, without moving its centred bounds.
+pub fn reveal_recipient(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(raw) = handle.as_raw()
+    {
+        let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+        // SAFETY: the window and its borrowed native handle are live for this call.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    window.activate_window();
+}
+
+/// GPUI's Windows display ID is the HMONITOR of the corresponding screen.
+pub fn pointer_display() -> Option<gpui::DisplayId> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos writes to a local POINT, MonitorFromPoint borrows no memory.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        (!monitor.0.is_null()).then(|| gpui::DisplayId::new(monitor.0 as u64))
+    }
+}
+
 /// Resting position of the panel in DIPs: bottom-right of the primary work
 /// area, leaving a small margin so it sits just above the tray.
 ///
@@ -910,7 +961,7 @@ pub fn activate_panel_window() {
 /// hides behind the taskbar, and the system DPI so the result is in the same
 /// logical coordinate space the window is created in.
 #[must_use]
-pub fn panel_origin_dips() -> Option<(f32, f32)> {
+pub fn panel_geometry_dips() -> Option<(f32, f32, f32)> {
     unsafe {
         let mut area = RECT::default();
         let ok = SystemParametersInfoW(
@@ -925,10 +976,11 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let width = crate::ui::PANEL_W * scale;
-        let height = crate::ui::PANEL_H * scale;
+        let panel_h = crate::ui::panel_height((area.bottom - area.top) as f32 / scale);
+        let height = panel_h * scale;
         let x = (area.right as f32 - width - 12.0) / scale;
         let y = (area.bottom as f32 - height - 12.0) / scale;
-        Some((x, y))
+        Some((x, y, panel_h))
     }
 }
 
@@ -957,7 +1009,7 @@ pub fn shelf_origin_dips() -> Option<(f32, f32)> {
 }
 
 /// Positions the panel just above the tray click point, centred on it
-/// horizontally, and resets it to the design size (380x560 DIP) at the
+/// horizontally, and resets it to the available design size at the
 /// window DPI — undoing any Aero Snap maximize or manual resize that
 /// happened while dragging the titlebar.
 ///
@@ -982,7 +1034,8 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let width = (crate::ui::PANEL_W * scale) as i32;
-        let height = (crate::ui::PANEL_H * scale) as i32;
+        let height = (crate::ui::panel_height((area.bottom - area.top) as f32 / scale) * scale)
+            .round() as i32;
 
         // Anchor: above the click point, centred on it; fall back to the
         // bottom-right corner when there is no click to anchor to.

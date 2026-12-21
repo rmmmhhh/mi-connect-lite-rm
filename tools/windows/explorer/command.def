@@ -1,0 +1,4 @@
+LIBRARY "Command"
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

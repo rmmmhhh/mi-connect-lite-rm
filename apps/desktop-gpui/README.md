@@ -13,6 +13,12 @@
 | launchd 自启 | 设置页写 `HKCU\...\Run\MiConnectLite`（与 `mcl install` 同一值） |
 | Touch ID 跨端解锁 / OBS 直推 | Windows Hello（CNG RSA-2048 + `UserConsentVerifier`）/ 本地 HTTP MPEG-TS 流 |
 
+## 资源管理器发送
+
+右键发送和共享入口使用独立窗口，在鼠标所在显示器的工作区居中。左侧显示所选文件，右侧点击设备后才发送。主面板的待发列表单独保留。窗口上限为 840 × 500 DIP，自动适应较小的工作区。
+
+设备图标根据设备名称或手动填写的型号显示。识别不到手机或平板型号的设备（如 EMM）使用电脑图标。图标只影响显示，不参与协议和权限判断。
+
 ## 代码入口
 
 - `src/main.rs`：单实例互斥、`AppUserModelID`、托盘常驻；隐藏的 `RootView` 面板与快传小窗在这里创建。支持 `--screenshot <dir>` 离屏截图模式。
@@ -24,13 +30,15 @@
 
 ## 界面规范（WinUI 3 / Fluent 2）
 
-尺寸、颜色与字阶取自 WinUI 3 theme resource，而非按观感调整：
+面板使用 Fluent 字阶和控件状态，自定义浅色与深色主题。左侧导航始终可见，右侧内容区独立滚动。
 
 | 元素 | 规格 |
 | --- | --- |
 | 字阶 | Caption 12/16 · Body 14/20 · BodyStrong 14/20 · Subtitle 20/28 SemiLight |
-| 页面标签页 | 48px 条 + 40px 项、14px 文字（选中 SemiBold）、16×3 强调色指示条 |
-| 按钮 / 卡片 | 按钮 32px 高、11px 左右内边距、4px 圆角；卡片 4px 圆角与 `CardStrokeColorDefault` 描边 |
+| 主面板 | 宽 576 DIP，高度根据工作区在 480 到 640 DIP 之间调整 |
+| 左侧导航 | 宽 84 DIP，单项 64×62 DIP，选中项左侧有 3×24 DIP 指示条 |
+| 通知应用 | 每行两项，搜索和底部操作区固定，按手机分别保存 |
+| 按钮 / 卡片 | 按钮 32px 高、11px 左右内边距、7px 圆角。卡片 12px 圆角与 `CardStrokeColorDefault` 描边 |
 | InfoBar / 状态栏 | InfoBar 最小 48px 高；底部状态栏 36px、28px 条目、1×14 分隔线 |
 | 开关 | 40×20 轨道，滑块静止 12px / 悬停 14px / 按下 17×14（167ms），距活动边 3px |
 | 滚动条 | 右侧 12px 覆盖式栏，静止 8px 滑块（最小 30px），悬停展开、离开收缩、2s 无操作淡出 |
@@ -84,7 +92,7 @@ cargo test --locked --features headless-tests
 C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 ```
 
-会在 `pic` 目录生成 `windows-{share,clipboard,account,settings}.png`；README 中的 Windows 截图即由该模式生成。
+会在 `pic` 目录生成 `windows-{share,clipboard,account,settings,notification-apps,account-dark,send-to}.png`；README 中的 Windows 截图即由该模式生成。
 
 ## 首次联网放行与运行数据
 

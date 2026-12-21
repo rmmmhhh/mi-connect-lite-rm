@@ -36,6 +36,10 @@ pub struct Settings {
     /// (`notifi_trans`, same-account phones only). Off by default: the phone
     /// must approve the subscription on first use.
     pub notification_sync: bool,
+    /// None selects all same-account devices, including future arrivals.
+    pub notification_sources: mc_core::notification::NotificationSources,
+    /// Per-device overrides for phone notification subscriptions.
+    pub notification_profiles: mc_core::notification::NotificationProfiles,
     /// Whether dragging files from Explorer pops the floating quick-send shelf.
     #[serde(default = "default_true")]
     pub drop_shelf_enabled: bool,
@@ -43,6 +47,8 @@ pub struct Settings {
     /// the quick-send shelf and clipboard auto-connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_did: Option<String>,
+    /// Local model overrides indexed by the uppercase short device ID.
+    pub model_aliases: std::collections::BTreeMap<String, String>,
     /// Whether the Xiaomi account certificate bundle is used (turning this off
     /// switches back to anonymous `00 40 0e` discovery).
     #[serde(default = "default_true")]
@@ -107,8 +113,11 @@ impl Default for Settings {
             inbox_dir: None,
             listen_port: default_listen_port(),
             notification_sync: false,
+            notification_sources: Default::default(),
+            notification_profiles: Default::default(),
             drop_shelf_enabled: true,
             pinned_did: None,
+            model_aliases: Default::default(),
             use_account: true,
             app_display_scale: default_app_display_scale(),
             mirror_default_volume: DEFAULT_MIRROR_VOLUME,
@@ -146,13 +155,16 @@ impl Settings {
 
     /// Writes the settings back to disk, ignoring failures.
     pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
         let path = Self::path();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
-        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, text)
     }
 
     /// Default directory received files are published to.
