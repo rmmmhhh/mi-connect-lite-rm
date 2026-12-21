@@ -253,6 +253,9 @@ pub enum ServiceCommand {
     /// Initiates or refreshes an outbound same-account `00150323` `MessageCenter`
     /// mesh connection on the receiver's single bound UDP socket.
     ConnectMesh(SocketAddr),
+    /// Snapshot of all currently synchronized peer IDs, including when one
+    /// of several active links has expired without a global disconnect.
+    ListSyncedMeshes(std::sync::mpsc::Sender<Vec<String>>),
     /// Closes any proactive outbound `00150323` mesh state.
     DisconnectMesh,
     /// Pushes a host-observed local clipboard update immediately to synced peers.
@@ -285,6 +288,10 @@ pub enum ServiceCommand {
     /// directory, unsubscribing removed packages
     /// and re-subscribing the updated list on any synced mesh link.
     ReloadNotificationConfig,
+    /// Apply source selection without closing clipboard sessions.
+    SetNotificationSources(mc_core::notification::NotificationSources),
+    /// Update application filters without restarting unrelated device sessions.
+    SetNotificationProfiles(mc_core::notification::NotificationProfiles),
 }
 
 /// Default path to the user-editable JSON notification subscription list
@@ -299,6 +306,8 @@ const NOTIFY_RETRY_INTERVAL: Duration = Duration::from_secs(4);
 const NOTIFY_MAX_RETRIES: u8 = 15;
 
 struct NotificationRuntimeState {
+    profiles: mc_core::notification::NotificationProfiles,
+    sources: mc_core::notification::NotificationSources,
     enabled: bool,
     config_path: PathBuf,
     config: NotificationSubscriptionConfig,
@@ -310,8 +319,14 @@ struct NotificationRuntimeState {
 }
 
 impl NotificationRuntimeState {
+    fn allows(&self, did: &str) -> bool {
+        self.enabled && self.sources.includes(did)
+    }
+
     fn new(enabled: bool, config_path: PathBuf) -> Self {
         let mut runtime = Self {
+            profiles: mc_core::notification::NotificationProfiles::default(),
+            sources: mc_core::notification::NotificationSources::default(),
             enabled,
             config_path,
             config: NotificationSubscriptionConfig::default(),
@@ -573,6 +588,18 @@ fn process_command<P: Pasteboard>(
     on_event: Option<&dyn Fn(crate::NativeEvent)>,
 ) {
     match cmd {
+        ServiceCommand::ListSyncedMeshes(reply) => {
+            let _ = reply.send(
+                links
+                    .values()
+                    .filter(|link| {
+                        !link.peer_did.is_empty()
+                            && link.mesh.as_ref().is_some_and(|mesh| mesh.synced)
+                    })
+                    .map(|link| link.peer_did.to_ascii_uppercase())
+                    .collect(),
+            );
+        }
         ServiceCommand::ConnectMesh(peer) => {
             let Some(bundle) = options.identity_bundle.as_ref() else {
                 if let Some(cb) = on_event {
@@ -591,7 +618,7 @@ fn process_command<P: Pasteboard>(
                                 peer_did: existing.peer_did.clone(),
                             });
                         }
-                        if notif_state.enabled
+                        if notif_state.allows(&existing.peer_did)
                             && !matches!(notif_state.state, NotificationSyncState::Active { .. })
                         {
                             notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
@@ -715,95 +742,96 @@ fn process_command<P: Pasteboard>(
                 error_code,
             );
         }
-        ServiceCommand::SetNotificationSync { enabled } => {
-            notif_state.enabled = enabled;
-            if enabled {
-                if let Err(message) = notif_state.reload_config() {
-                    notif_state.state = NotificationSyncState::Error { message };
-                    notif_state.next_subscribe_at = None;
-                    notif_state.emit_state("", on_event);
-                    return;
+        ServiceCommand::SetNotificationSync { .. } | ServiceCommand::SetNotificationSources(_) => {
+            let was_enabled = notif_state.enabled;
+            let previous = notif_state.sources.clone();
+            match cmd {
+                ServiceCommand::SetNotificationSync { enabled } => notif_state.enabled = enabled,
+                ServiceCommand::SetNotificationSources(sources) => notif_state.sources = sources,
+                _ => unreachable!(),
+            }
+            if notif_state.enabled
+                && !was_enabled
+                && let Err(message) = notif_state.reload_config()
+            {
+                notif_state.state = NotificationSyncState::Error { message };
+                notif_state.next_subscribe_at = None;
+                notif_state.emit_state("", on_event);
+                return;
+            }
+            let mut any = false;
+            let mut added = false;
+            for session in links.values_mut() {
+                let did = &session.peer_did;
+                let old = was_enabled && previous.includes(did);
+                let new = notif_state.allows(did);
+                let Some(mesh) = session.mesh.as_mut() else {
+                    continue;
+                };
+                if let Some(pending) = mesh.pending_sync.as_mut() {
+                    pending.notification_sync = new;
                 }
-                let mut any_synced = false;
-                let mut peer_did = String::new();
-                for session in links.values_mut() {
-                    if let Some(mesh) = session.mesh.as_mut() {
-                        mesh.notifications_denied = false;
-                        mesh.app_query = None;
-                        mesh.subscription = Subscription::default();
-                        mesh.reactive_unsub_sent.clear();
-                    }
-                    if session
-                        .mesh
-                        .as_ref()
-                        .is_some_and(|m| m.synced && m.account_peer.is_some())
-                    {
-                        any_synced = true;
-                        peer_did.clone_from(&session.peer_did);
-                        if let Some(bundle) = options.identity_bundle.as_ref() {
-                            let _ = session.send_mesh_sync_update(
-                                socket,
-                                now,
-                                options.name,
-                                bundle,
-                                true,
-                            );
-                        }
-                    }
+                if !mesh.synced || mesh.account_peer.is_none() {
+                    continue;
                 }
-                if any_synced {
+                any |= new;
+                if old == new {
+                    continue;
+                }
+                mesh.app_query = None;
+                mesh.notifications_denied = false;
+                mesh.reactive_unsub_sent.clear();
+                let subscription = std::mem::take(&mut mesh.subscription);
+                if new {
+                    added = true;
                     notif_state.state = NotificationSyncState::Subscribing;
-                    notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
-                    notif_state.emit_state(&peer_did, on_event);
+                    notif_state.emit_state(did, on_event);
                 } else {
-                    notif_state.state = NotificationSyncState::WaitingMesh;
-                    notif_state.next_subscribe_at = None;
-                    notif_state.emit_state("", on_event);
-                }
-            } else {
-                for session in links.values_mut() {
-                    if session
-                        .mesh
-                        .as_ref()
-                        .is_some_and(|m| m.synced && m.account_peer.is_some())
-                    {
-                        let mesh = session.mesh.as_mut().unwrap();
-                        mesh.app_query = None;
-                        mesh.reactive_unsub_sent.clear();
-                        let subscription = std::mem::take(&mut mesh.subscription);
-                        let packages_to_unsub = if subscription.packages.is_empty() {
-                            notif_state.config.enabled_packages()
-                        } else {
-                            subscription.packages
-                        };
-                        for batch in packages_to_unsub.chunks(NOTIFICATION_BATCH) {
-                            let unsub = encode_unsubscribe_request(batch);
-                            let _ = session.send_notification_topic(
-                                socket,
-                                now,
-                                options.identity,
-                                &unsub,
-                            );
-                        }
-                        if let Some(bundle) = options.identity_bundle.as_ref() {
-                            let _ = session.send_mesh_sync_update(
-                                socket,
-                                now,
-                                options.name,
-                                bundle,
-                                false,
-                            );
-                        }
+                    let packages = if subscription.packages.is_empty() {
+                        notif_state
+                            .profiles
+                            .config_for(did, &notif_state.config)
+                            .enabled_packages()
+                    } else {
+                        subscription.packages
+                    };
+                    for batch in packages.chunks(NOTIFICATION_BATCH) {
+                        let _ = session.send_notification_topic(
+                            socket,
+                            now,
+                            options.identity,
+                            &encode_unsubscribe_request(batch),
+                        );
                     }
                 }
-                notif_state.state = NotificationSyncState::Disabled;
+                if let Some(bundle) = options.identity_bundle.as_ref() {
+                    let _ = session.send_mesh_sync_update(socket, now, options.name, bundle, new);
+                }
+            }
+            if added {
+                notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
+            }
+            if !any {
+                notif_state.state = if notif_state.enabled {
+                    NotificationSyncState::WaitingMesh
+                } else {
+                    NotificationSyncState::Disabled
+                };
                 notif_state.next_subscribe_at = None;
                 notif_state.retry_attempts = 0;
                 notif_state.emit_state("", on_event);
             }
         }
-        ServiceCommand::ReloadNotificationConfig => {
-            if let Err(message) = notif_state.reload_config() {
+        ServiceCommand::ReloadNotificationConfig | ServiceCommand::SetNotificationProfiles(_) => {
+            let previous_profiles = match cmd {
+                ServiceCommand::SetNotificationProfiles(next) => {
+                    Some(std::mem::replace(&mut notif_state.profiles, next))
+                }
+                _ => None,
+            };
+            if previous_profiles.is_none()
+                && let Err(message) = notif_state.reload_config()
+            {
                 if notif_state.enabled {
                     notif_state.state = NotificationSyncState::Error { message };
                     notif_state.next_subscribe_at = None;
@@ -814,24 +842,37 @@ fn process_command<P: Pasteboard>(
             if !notif_state.enabled {
                 return;
             }
-            let next_enabled = notif_state.config.enabled_packages();
+
             let mut any_synced = false;
             let mut peer_did = String::new();
             for session in links.values_mut() {
+                let key = session.peer_did.to_ascii_uppercase();
+                if !notif_state.allows(&key)
+                    || previous_profiles
+                        .as_ref()
+                        .is_some_and(|old| old.0.get(&key) == notif_state.profiles.0.get(&key))
+                {
+                    continue;
+                }
+                let config = notif_state.profiles.config_for(&key, &notif_state.config);
+                let next_enabled = config.enabled_packages();
+
                 if session
                     .mesh
                     .as_ref()
                     .is_some_and(|m| m.synced && m.account_peer.is_some())
                 {
-                    any_synced = true;
-                    peer_did.clone_from(&session.peer_did);
+                    if !next_enabled.is_empty() || config.include_recent_apps {
+                        any_synced = true;
+                        peer_did.clone_from(&session.peer_did);
+                    }
                     let removed: Vec<String> = {
                         let mesh = session.mesh.as_mut().unwrap();
                         mesh.app_query = None;
                         mesh.notifications_denied = false;
                         mesh.reactive_unsub_sent.clear();
                         let previous = std::mem::take(&mut mesh.subscription);
-                        if notif_state.config.include_recent_apps {
+                        if config.include_recent_apps {
                             Vec::new()
                         } else {
                             previous
@@ -846,7 +887,7 @@ fn process_command<P: Pasteboard>(
                         let _ =
                             session.send_notification_topic(socket, now, options.identity, &unsub);
                     }
-                    if next_enabled.is_empty() && !notif_state.config.include_recent_apps {
+                    if next_enabled.is_empty() && !config.include_recent_apps {
                         let query = encode_query_request();
                         let _ =
                             session.send_notification_topic(socket, now, options.identity, &query);
@@ -1145,6 +1186,10 @@ fn run_receiver<P: Pasteboard>(
             let mut missing_apps = false;
             let mut send_failed = false;
             for session in links.values_mut() {
+                if !notif_state.allows(&session.peer_did) {
+                    continue;
+                }
+
                 let Some(mesh) = session
                     .mesh
                     .as_mut()
@@ -1152,10 +1197,26 @@ fn run_receiver<P: Pasteboard>(
                 else {
                     continue;
                 };
+                if mesh.subscription.terminal {
+                    continue;
+                }
                 if mesh.subscription.packages.is_empty() {
-                    let rx = mesh.app_query.get_or_insert_with(|| {
-                        app_query(options, session.remote, &notif_state.config)
-                    });
+                    let config = notif_state
+                        .profiles
+                        .config_for(&session.peer_did, &notif_state.config);
+                    if !config.include_recent_apps
+                        && config.enabled_packages().is_empty()
+                        && notif_state
+                            .profiles
+                            .0
+                            .contains_key(&session.peer_did.to_ascii_uppercase())
+                    {
+                        mesh.subscription.terminal = true;
+                        continue;
+                    }
+                    let rx = mesh
+                        .app_query
+                        .get_or_insert_with(|| app_query(options, session.remote, &config));
                     match rx.try_recv() {
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             pending = true;
@@ -1208,8 +1269,7 @@ fn run_receiver<P: Pasteboard>(
             } else if missing_apps {
                 notif_state.next_subscribe_at = None;
                 notif_state.state = NotificationSyncState::Error {
-                    message: "订阅名单为空，请在 notification-apps.json 中启用至少一个应用"
-                        .to_owned(),
+                    message: "请在设备的应用列表中勾选至少一个应用".to_owned(),
                 };
                 notif_state.emit_state("", on_event);
             } else if send_failed {
@@ -1218,10 +1278,12 @@ fn run_receiver<P: Pasteboard>(
                 // sync happened. Keep retrying within the normal bound.
                 notif_state.retry_attempts = notif_state.retry_attempts.saturating_add(1);
                 notif_state.next_subscribe_at = Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
-            } else if !matches!(notif_state.state, NotificationSyncState::Active { .. }) {
+            } else {
                 notif_state.next_subscribe_at = None;
-                notif_state.state = NotificationSyncState::WaitingMesh;
-                notif_state.emit_state("", on_event);
+                if matches!(notif_state.state, NotificationSyncState::Subscribing) {
+                    notif_state.state = NotificationSyncState::WaitingMesh;
+                    notif_state.emit_state("", on_event);
+                }
             }
         }
 
@@ -1515,6 +1577,7 @@ struct Subscription {
     offset: usize,
     confirmed: usize,
     query_sent: bool,
+    terminal: bool,
 }
 
 impl Subscription {
@@ -1716,7 +1779,8 @@ fn handle_phone_notification<P: Pasteboard>(
     account_peer: DidShort,
 ) {
     let peer_did = account_peer.to_text();
-    let identity_ok = !mesh.notifications_denied
+    let identity_ok = notif_state.allows(&peer_did)
+        && !mesh.notifications_denied
         && (msg.sender_device_id.is_empty() || msg.sender_device_id == peer_did)
         && (msg.target_device_id.is_empty()
             || route
@@ -1725,17 +1789,18 @@ fn handle_phone_notification<P: Pasteboard>(
     if !identity_ok {
         return;
     }
-    if !is_package_allowed(
-        &msg.package_name,
-        &mesh.subscription.packages,
-        &notif_state.config,
-    ) {
+    let config = notif_state
+        .profiles
+        .config_for(&peer_did, &notif_state.config);
+    if !notif_state.profiles.permits(&peer_did, &msg.package_name)
+        || !is_package_allowed(&msg.package_name, &mesh.subscription.packages, &config)
+    {
         let pkg = msg.package_name.trim();
         println!(
             "<= notifi_trans dropped unlisted package (has_package={})",
             !pkg.is_empty()
         );
-        if (!mesh.subscription.packages.is_empty() || !notif_state.config.include_recent_apps)
+        if (!mesh.subscription.packages.is_empty() || !config.include_recent_apps)
             && is_valid_package_name(pkg)
             && mesh.reactive_unsub_sent.len() < MAX_REACTIVE_UNSUB
             && mesh.reactive_unsub_sent.insert(pkg.to_owned())
@@ -1754,11 +1819,10 @@ fn handle_phone_notification<P: Pasteboard>(
             .auto_copy_verify_code
             .then(|| msg.extract_verify_code())
             .flatten();
-        if let Some(code) = verify_code.as_deref()
-            && let Some(bridge) = clipboard
-        {
-            let _ = bridge.apply_local_text_without_echo(code);
-        }
+        let verify_code_copied = verify_code.as_deref().zip(clipboard).map(|(code, bridge)| {
+            // Ok(false) means the code is already on the clipboard.
+            bridge.apply_local_text_without_echo(code).is_ok()
+        });
         let Some(cb) = route.on_event else {
             println!(
                 "<= phone notification received (content hidden, has_verify_code={})",
@@ -1771,7 +1835,7 @@ fn handle_phone_notification<P: Pasteboard>(
             !msg.package_name.is_empty(),
             verify_code.is_some()
         );
-        let app_name = notif_state.config.display_name_for(&msg.package_name);
+        let app_name = config.display_name_for(&msg.package_name);
         cb(crate::NativeEvent::PhoneNotificationReceived {
             peer_did,
             peer_addr: route.peer_addr.to_owned(),
@@ -1785,6 +1849,7 @@ fn handle_phone_notification<P: Pasteboard>(
             content: msg.content,
             timestamp: msg.timestamp,
             verify_code,
+            verify_code_copied,
         });
     }
 }
@@ -1803,7 +1868,10 @@ fn handle_notification_query(
     );
     if code == CODE_SUCCESS {
         let desired = if mesh.subscription.packages.is_empty() {
-            notif_state.config.enabled_packages()
+            notif_state
+                .profiles
+                .config_for(peer_did, &notif_state.config)
+                .enabled_packages()
         } else {
             mesh.subscription.packages.clone()
         };
@@ -2089,27 +2157,7 @@ impl ChannelSocket {
                     && let Some(bridge) = clipboard
                 {
                     match ClipPacket::decode(&payload) {
-                        Ok(packet) => match bridge.apply_remote_packet(&packet) {
-                            Ok(Some(text)) => {
-                                if let Some(cb) = on_event {
-                                    cb(crate::NativeEvent::ClipboardReceived {
-                                        source_did: packet.source_did.clone(),
-                                        preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
-                                        char_count: text.chars().count(),
-                                        text: text.clone(),
-                                    });
-                                }
-                                println!(
-                                    "<= clipboard synced from {} ({} chars)",
-                                    packet.source_did,
-                                    text.chars().count()
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                eprintln!("<- failed to apply remote clipboard: {error}");
-                            }
-                        },
+                        Ok(packet) => apply_incoming_clipboard(bridge, &packet, on_event),
                         Err(error) => {
                             eprintln!("<- invalid ClipPacket ({} bytes): {error}", payload.len());
                         }
@@ -2764,7 +2812,7 @@ impl Link {
                     peer_did: self.peer_did.clone(),
                 });
             }
-            if notif_state.enabled {
+            if notif_state.allows(&self.peer_did) {
                 notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
             }
         }
@@ -2936,14 +2984,14 @@ impl Link {
                 synced = false;
                 pending_sync = Some(PendingMeshSync {
                     due: Instant::now() + MESH_OFFLINE_SYNC_DELAY,
-                    notification_sync: notif_state.enabled,
+                    notification_sync: notif_state.allows(&self.peer_did),
                     emit_synced: true,
                 });
             } else {
                 let sync = super::native_send::build_mesh_sync_frame_with_options(
                     local_name,
                     bundle,
-                    notif_state.enabled,
+                    notif_state.allows(&self.peer_did),
                 );
                 let packet = crate::mesh_initiator::sync_frame_packet(peer_seq, &key, &sync)?;
                 send(
@@ -2953,7 +3001,7 @@ impl Link {
                 )?;
                 println!(
                     "-> mesh 00150323 sent SyncFrame to peer_seq={peer_seq} (notification_sync={}, {} bytes plaintext)",
-                    notif_state.enabled,
+                    notif_state.allows(&self.peer_did),
                     sync.len()
                 );
             }
@@ -2979,7 +3027,7 @@ impl Link {
                     peer_did: self.peer_did.clone(),
                 });
             }
-            if notif_state.enabled {
+            if notif_state.allows(&self.peer_did) {
                 notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
             }
         }
@@ -3356,31 +3404,8 @@ impl Link {
                     extend,
                     full_text: None,
                 };
-                match bridge.apply_remote_packet(&pkt) {
-                    Ok(Some(text)) => {
-                        if let Some(cb) = on_event {
-                            cb(crate::NativeEvent::ClipboardReceived {
-                                source_did: self.peer_did.clone(),
-                                preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
-                                char_count: text.chars().count(),
-                                text: text.clone(),
-                            });
-                        }
-                        println!(
-                            "<= clipboard synced from {} via 00150323 MessageCenter ({} chars)",
-                            self.peer_did,
-                            text.chars().count()
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "<- failed to apply remote clipboard from {} via 00150323 MessageCenter: {error}",
-                            self.peer_did
-                        );
-                    }
-                }
-            } else if notif_state.enabled
+                apply_incoming_clipboard(bridge, &pkt, on_event);
+            } else if notif_state.allows(&self.peer_did)
                 && self
                     .mesh
                     .as_ref()
@@ -3463,21 +3488,21 @@ impl Link {
                     next,
                     NotificationSyncState::Active { .. } | NotificationSyncState::Subscribing
                 );
-                notif_state.state = next;
-                match &notif_state.state {
+                mesh.subscription.terminal = matches!(
+                    next,
                     NotificationSyncState::Active { .. }
-                    | NotificationSyncState::SwitchOff
-                    | NotificationSyncState::Error { .. }
-                    | NotificationSyncState::Disabled => {
-                        notif_state.next_subscribe_at = None;
-                    }
-                    NotificationSyncState::AwaitingPhonePermission => {
-                        if notif_state.retry_attempts < NOTIFY_MAX_RETRIES {
-                            notif_state.next_subscribe_at =
-                                Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
-                        }
-                    }
-                    NotificationSyncState::WaitingMesh | NotificationSyncState::Subscribing => {}
+                        | NotificationSyncState::SwitchOff
+                        | NotificationSyncState::Error { .. }
+                        | NotificationSyncState::Disabled
+                );
+                notif_state.state = next;
+                // Leave other peers' pending subscriptions scheduled.
+                if matches!(
+                    notif_state.state,
+                    NotificationSyncState::AwaitingPhonePermission
+                ) && notif_state.retry_attempts < NOTIFY_MAX_RETRIES
+                {
+                    notif_state.next_subscribe_at = Some(Instant::now() + NOTIFY_RETRY_INTERVAL);
                 }
                 notif_state.emit_state(&peer_did, on_event);
             }
@@ -3533,7 +3558,7 @@ impl Link {
             let reply = super::native_send::build_mesh_reply_sync_frame_with_options(
                 local_name,
                 bundle,
-                notif_state.enabled && mesh.account_peer.is_some(),
+                notif_state.allows(&self.peer_did) && mesh.account_peer.is_some(),
             );
             let mut body = vec![mesh.peer_seq, 1];
             body.extend_from_slice(&mesh.key.seal(&reply)?);
@@ -3549,23 +3574,20 @@ impl Link {
                     peer_did: self.peer_did.clone(),
                 });
             }
-            if notif_state.enabled
-                && !matches!(notif_state.state, NotificationSyncState::Active { .. })
-            {
+            if notif_state.allows(&self.peer_did) && !mesh.subscription.terminal {
                 notif_state.schedule_subscribe(NOTIFY_INITIAL_SUBSCRIBE_DELAY);
             }
             println!(
                 "-> mesh 00150323 sent ReplySyncFrame to peer_seq={} (notification_sync={})",
-                mesh.peer_seq, notif_state.enabled
+                mesh.peer_seq,
+                notif_state.allows(&self.peer_did)
             );
         } else if sync_type == Some(2) {
             println!(
                 "<- mesh 00150323 received ReplySyncFrame ({} bytes plaintext)",
                 plain.len()
             );
-            if notif_state.enabled
-                && !matches!(notif_state.state, NotificationSyncState::Active { .. })
-            {
+            if notif_state.allows(&self.peer_did) && !mesh.subscription.terminal {
                 notif_state.schedule_subscribe(Duration::from_millis(100));
             }
         }
@@ -4569,6 +4591,45 @@ pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
 /// [`crate::NativeEvent::ClipboardSent`].
 pub(crate) const CLIPBOARD_PREVIEW_CHARS: usize = 120;
 
+/// Treat transport receipt and a successful OS write as separate outcomes.
+pub(crate) fn apply_incoming_clipboard<P: Pasteboard>(
+    bridge: &mut ClipboardBridge<P>,
+    packet: &ClipPacket,
+    on_event: Option<&dyn Fn(crate::NativeEvent)>,
+) {
+    match bridge.apply_remote_packet(packet) {
+        Ok(Some(text)) => {
+            println!(
+                "<= clipboard synced from {} ({} chars)",
+                packet.source_did,
+                text.chars().count()
+            );
+            if let Some(cb) = on_event {
+                cb(crate::NativeEvent::ClipboardReceived {
+                    source_did: packet.source_did.clone(),
+                    preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+                    char_count: text.chars().count(),
+                    text,
+                });
+            }
+        }
+        Ok(None) => {}
+        Err(mc_clipboard::sync::SyncError::Io(error)) => {
+            eprintln!("<- clipboard write failed: {error}");
+            if let Some(cb) = on_event
+                && let Some(text) = packet.plain_text()
+            {
+                cb(crate::NativeEvent::ClipboardWriteFailed {
+                    source_did: packet.source_did.clone(),
+                    preview: truncate_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+                    text,
+                });
+            }
+        }
+        Err(error) => eprintln!("<- invalid clipboard packet: {error}"),
+    }
+}
+
 /// Truncated text preview of the clipboard text being sent to a peer.
 pub(crate) fn clipboard_packet_preview(pkt: &ClipPacket) -> String {
     pkt.plain_text()
@@ -4857,6 +4918,38 @@ mod tests {
             Some(ServiceKind::Synergy)
         );
         assert_eq!(classify_service("pcmanager:unknown"), None);
+    }
+
+    #[test]
+    fn clipboard_io_failure_is_reported_and_identical_packet_can_retry() {
+        use std::cell::{Cell, RefCell};
+        struct BusyOnce(Cell<bool>);
+        impl Pasteboard for BusyOnce {
+            fn read_text(&self) -> std::io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn write_text(&self, _: &str) -> std::io::Result<()> {
+                if self.0.replace(false) {
+                    return Err(std::io::Error::other("busy"));
+                }
+                Ok(())
+            }
+            fn is_sensitive(&self) -> bool {
+                false
+            }
+        }
+        let mut receiver = ClipboardBridge::new("desktop", BusyOnce(Cell::new(true))).unwrap();
+        let mut sender = ClipboardBridge::new("phone", NoopPasteboard::new()).unwrap();
+        let full = "文".repeat(CLIPBOARD_PREVIEW_CHARS + 30);
+        let packet = sender.push_local_text(&full).unwrap();
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        apply_incoming_clipboard(&mut receiver, &packet, Some(&emit));
+        apply_incoming_clipboard(&mut receiver, &packet, Some(&emit));
+        assert!(matches!(events.borrow().as_slice(), [
+            crate::NativeEvent::ClipboardWriteFailed { text, preview, .. },
+            crate::NativeEvent::ClipboardReceived { text: retried, .. }
+        ] if *text == full && *retried == full && preview.ends_with('…')));
     }
 
     #[test]

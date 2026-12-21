@@ -5,6 +5,7 @@
 //! sensitive (password manager / transient) pasteboard entries.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -22,12 +23,21 @@ pub enum SyncError {
     Codec(#[from] CodecError),
 }
 
+/// One chance to repair a cross-device clipboard replay. Only a digest of
+/// the previous content is kept, and a new user copy cancels the repair.
+struct RecentPhoneWrite {
+    previous: [u8; 32],
+    text: String,
+    until: Instant,
+}
+
 /// Stateful bridge between a local [`Pasteboard`] and `universalClipboard` packets.
 pub struct ClipboardBridge<P> {
     local_did: String,
     pasteboard: P,
     next_seq: u64,
     last_digest: Option<[u8; 32]>,
+    recent: Option<RecentPhoneWrite>,
 }
 
 impl<P: Pasteboard> ClipboardBridge<P> {
@@ -43,6 +53,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             pasteboard,
             next_seq: 1,
             last_digest: initial,
+            recent: None,
         })
     }
 
@@ -62,6 +73,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             pasteboard,
             next_seq: 1,
             last_digest: initial,
+            recent: None,
         }
     }
 
@@ -77,18 +89,36 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     /// Returns `Ok(None)` when the clipboard is unchanged, empty, echoes the
     /// last remote write, or carries a concealed/transient marker.
     pub fn poll_local(&mut self) -> io::Result<Option<ClipPacket>> {
+        if self
+            .recent
+            .as_ref()
+            .is_some_and(|w| Instant::now() >= w.until)
+        {
+            self.recent = None;
+        }
         let Some(text) = self.pasteboard.read_text()? else {
+            self.recent = None;
             return Ok(None);
         };
         if text.is_empty() {
+            self.recent = None;
             return Ok(None);
         }
         let digest = sha256(text.as_bytes());
         if self.last_digest == Some(digest) {
             return Ok(None);
         }
+        let recent = self.recent.take();
         if self.pasteboard.is_sensitive() {
             self.last_digest = Some(digest);
+            return Ok(None);
+        }
+        if let Some(write) = recent
+            && write.previous == digest
+            && Instant::now() < write.until
+            && self.pasteboard.restore_replayed_text(&text, &write.text)?
+        {
+            // Keep the phone digest. Do not send the replay back to peers.
             return Ok(None);
         }
         Ok(Some(self.build_local_packet(&text, digest)))
@@ -111,6 +141,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     }
 
     fn build_local_packet(&mut self, text: &str, digest: [u8; 32]) -> ClipPacket {
+        self.recent = None;
         self.last_digest = Some(digest);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -167,9 +198,10 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             return Ok(false);
         }
         let digest = sha256(text.as_bytes());
-        if self.last_digest == Some(digest) {
+        if self.last_digest == Some(digest) && self.pasteboard.still_contains(text) {
             return Ok(false);
         }
+        self.recent = None;
         self.pasteboard.write_text_local_only(text)?;
         self.last_digest = Some(digest);
         Ok(true)
@@ -180,10 +212,18 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             return Ok(None);
         }
         let digest = sha256(text.as_bytes());
-        if self.last_digest == Some(digest) {
+        if self.last_digest == Some(digest) && self.pasteboard.still_contains(text) {
             return Ok(None);
         }
         self.pasteboard.write_text(text)?;
+        self.recent = self
+            .last_digest
+            .filter(|old| cfg!(windows) && *old != digest)
+            .map(|previous| RecentPhoneWrite {
+                previous,
+                text: text.to_owned(),
+                until: Instant::now() + Duration::from_millis(1000),
+            });
         self.last_digest = Some(digest);
         Ok(Some(text.to_owned()))
     }
@@ -199,6 +239,81 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::pasteboard::MemoryPasteboard;
+
+    #[cfg(windows)]
+    #[test]
+    fn restores_only_the_previous_text_once_and_leaves_new_user_copies_alone() {
+        struct Replaying(MemoryPasteboard);
+        impl Pasteboard for Replaying {
+            fn read_text(&self) -> io::Result<Option<String>> {
+                self.0.read_text()
+            }
+            fn write_text(&self, text: &str) -> io::Result<()> {
+                self.0.write_text(text)
+            }
+            fn is_sensitive(&self) -> bool {
+                self.0.is_sensitive()
+            }
+            fn restore_replayed_text(&self, previous: &str, received: &str) -> io::Result<bool> {
+                assert_eq!(self.read_text()?.as_deref(), Some(previous));
+                self.write_text(received)?;
+                Ok(true)
+            }
+        }
+        let pb = Replaying(MemoryPasteboard::new());
+        pb.write_text("old").unwrap();
+        let mut bridge = ClipboardBridge::new("desktop", pb).unwrap();
+        bridge.apply_remote_text("phone").unwrap();
+        assert!(bridge.poll_local().unwrap().is_none());
+        bridge.pasteboard().write_text("old").unwrap();
+        assert!(bridge.poll_local().unwrap().is_none());
+        assert_eq!(
+            bridge.pasteboard().read_text().unwrap().as_deref(),
+            Some("phone")
+        );
+        assert!(bridge.poll_local().unwrap().is_none());
+        bridge.pasteboard().write_text("old").unwrap();
+        assert!(bridge.poll_local().unwrap().is_some());
+        bridge.apply_remote_text("phone2").unwrap();
+        bridge.pasteboard().write_text("new").unwrap();
+        assert_eq!(
+            bridge
+                .poll_local()
+                .unwrap()
+                .unwrap()
+                .plain_text()
+                .as_deref(),
+            Some("new")
+        );
+        bridge.apply_remote_text("phone3").unwrap();
+        bridge.recent.as_mut().unwrap().until = Instant::now();
+        bridge.pasteboard().write_text("new").unwrap();
+        assert!(bridge.poll_local().unwrap().is_some());
+        bridge.apply_remote_text("phone4").unwrap();
+        bridge.pasteboard().0.set(Some("new"), true);
+        assert!(bridge.poll_local().unwrap().is_none());
+        assert_eq!(
+            bridge.pasteboard().read_text().unwrap().as_deref(),
+            Some("new")
+        );
+        bridge.apply_local_text_without_echo("123456").unwrap();
+        assert!(bridge.recent.is_none());
+    }
+
+    #[test]
+    fn repeated_phone_copy_restores_replaced_or_cleared_clipboard_without_echo() {
+        let mut bridge = ClipboardBridge::new("desktop", MemoryPasteboard::new()).unwrap();
+        for replacement in [None, Some("other text"), Some("")] {
+            bridge.pasteboard().set(replacement, false);
+            assert!(bridge.apply_remote_text("phone").unwrap().is_some());
+            assert!(bridge.apply_remote_text("phone").unwrap().is_none());
+            assert!(bridge.poll_local().unwrap().is_none());
+        }
+        assert!(bridge.apply_local_text_without_echo("123456").unwrap());
+        bridge.pasteboard().set(None, false);
+        assert!(bridge.apply_local_text_without_echo("123456").unwrap());
+        assert!(bridge.poll_local().unwrap().is_none());
+    }
 
     #[test]
     fn skips_stale_initial_content_and_suppresses_echo_loops() {

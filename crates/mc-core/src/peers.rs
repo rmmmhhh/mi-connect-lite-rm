@@ -37,6 +37,39 @@ impl DiscoveredPeer {
     }
 }
 
+/// Extract a marketed model from an owner-prefixed device name.
+#[must_use]
+pub fn xiaomi_model(value: &str) -> Option<&str> {
+    let text = value.trim();
+    let model = text.rsplit_once('的').map_or(text, |(_, tail)| tail.trim());
+    let lower = model.to_ascii_lowercase();
+    ["xiaomi ", "redmi ", "poco ", "mi ", "小米", "红米"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        .then_some(model)
+}
+
+/// Retain only a name, never an old endpoint or account state.
+pub fn resolve_names(fresh: &mut [DiscoveredPeer], cached: &[DiscoveredPeer]) {
+    for peer in fresh {
+        let prior = cached
+            .iter()
+            .find(|old| {
+                old.did.eq_ignore_ascii_case(&peer.did)
+                    && old.uid_hash_hex.eq_ignore_ascii_case(&peer.uid_hash_hex)
+            })
+            .map(|p| p.name.trim())
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&peer.did));
+        let name = peer.name.trim();
+        let resolved = xiaomi_model(name)
+            .or_else(|| prior.and_then(xiaomi_model))
+            .or_else(|| (!name.is_empty() && !name.eq_ignore_ascii_case(&peer.did)).then_some(name))
+            .or(prior)
+            .unwrap_or(&peer.did);
+        peer.name = resolved.to_owned();
+    }
+}
+
 /// Prefer fresh observations, keeping the first usable entry per DID.
 #[must_use]
 pub fn remembered(
@@ -165,6 +198,20 @@ mod tests {
             uid_hash_hex: "0000".into(),
             same_account: false,
         }
+    }
+
+    #[test]
+    fn model_outlives_incomplete_advert_but_not_account_change() {
+        let mut old = peer("ABC", 1);
+        old.name = "小明的Xiaomi Pad 6 Pro".into();
+        let mut fresh = [peer("abc", 2)];
+        resolve_names(&mut fresh, std::slice::from_ref(&old));
+        assert_eq!(fresh[0].name, "Xiaomi Pad 6 Pro");
+        assert_eq!(fresh[0].port, 2);
+        fresh[0].uid_hash_hex = "1234".into();
+        fresh[0].name = "我的手机".into();
+        resolve_names(&mut fresh, &[old]);
+        assert_eq!(fresh[0].name, "我的手机");
     }
 
     #[test]

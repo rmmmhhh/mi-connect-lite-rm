@@ -314,12 +314,17 @@ pub fn probe_peer_hello(
             (h.role == 2 && h.body_field == 4).then_some(h)
         })
         .map_err(|_| format!("timed out waiting for peer Hello from {peer}"))?;
-    let did = peer_hello.device.device_id;
-    let peer_name = if peer_hello.device.name.trim().is_empty() {
-        did.clone()
-    } else {
-        peer_hello.device.name
-    };
+    let did = peer_hello.device.device_id.clone();
+    let device = &peer_hello.device;
+    let peer_name = mc_core::peers::xiaomi_model(&device.hardware)
+        .or_else(|| mc_core::peers::xiaomi_model(&device.name))
+        .or_else(|| {
+            [device.name.trim(), device.hardware.trim()]
+                .into_iter()
+                .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&did))
+        })
+        .unwrap_or(&did)
+        .to_owned();
     let uid_hash_hex = if peer_hello.device.account_hash.is_empty() {
         "0000".to_owned()
     } else {
@@ -1003,24 +1008,8 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
             }) = channel.decode_channel_payload(&raw)?
                 && message_type == super::receive_probe::CLIP_MESSAGE_TYPE
                 && let Ok(packet) = ClipPacket::decode(&payload)
-                && let Ok(Some(text)) = bridge.apply_remote_packet(&packet)
             {
-                if let Some(cb) = on_event {
-                    cb(crate::NativeEvent::ClipboardReceived {
-                        source_did: packet.source_did.clone(),
-                        preview: crate::receive_probe::truncate_preview(
-                            &text,
-                            crate::receive_probe::CLIPBOARD_PREVIEW_CHARS,
-                        ),
-                        char_count: text.chars().count(),
-                        text: text.clone(),
-                    });
-                }
-                println!(
-                    "<= clipboard synced from {} ({} chars)",
-                    packet.source_did,
-                    text.chars().count()
-                );
+                crate::receive_probe::apply_incoming_clipboard(&mut bridge, &packet, on_event);
             }
         }
         if last_poll.elapsed() >= Duration::from_millis(200) {
@@ -1317,25 +1306,7 @@ impl MeshSession {
                                 extend,
                                 full_text: None,
                             };
-                            if let Ok(Some(text)) = bridge.apply_remote_packet(&pkt) {
-                                if let Some(cb) = on_event {
-                                    cb(crate::NativeEvent::ClipboardReceived {
-                                        source_did: self.peer_did.clone(),
-                                        preview: crate::receive_probe::truncate_preview(
-                                            &text,
-                                            crate::receive_probe::CLIPBOARD_PREVIEW_CHARS,
-                                        ),
-                                        char_count: text.chars().count(),
-                                        text: text.clone(),
-                                    });
-                                }
-                                println!(
-                                    "<= clipboard synced from {} via MessageCenter ({} chars): {:?}",
-                                    self.peer_did,
-                                    text.chars().count(),
-                                    text
-                                );
-                            }
+                            crate::receive_probe::apply_incoming_clipboard(bridge, &pkt, on_event);
                         }
                         Ok(None) => {
                             println!(

@@ -365,15 +365,51 @@ impl Advert {
         // The length byte cannot exceed the model name limit.
         raw.push(u8::try_from(model.len()).unwrap_or(0));
         raw.extend_from_slice(model);
+        if let Some((offset, old)) = self.model_field() {
+            raw.extend_from_slice(&self.raw[offset + 2 + old.len()..]);
+        }
         Self { raw }
     }
 
-    /// Where the trailing `0x02 <len> <model>` block starts, when present.
-    fn model_tail_start(&self) -> usize {
-        let Some(name) = self.model_name() else {
-            return self.raw.len();
+    /// `HyperOS` may append more attributes after the UTF-8 device name.
+    /// Find its tag and length, never infer the boundary from printable bytes.
+    fn model_field(&self) -> Option<(usize, &str)> {
+        let raw = &self.raw;
+        let start = self.port_offset().saturating_add(2).min(raw.len());
+        // A computer advert has a fixed block and a single length byte.
+        if raw[0] == 0 && matches!(raw[1], 0x40 | 0x41) {
+            let len_at = if raw[1] == 0x41 { 11 } else { 9 } + 17;
+            let name = raw.get(len_at + 1..)?;
+            if name.len() == usize::from(*raw.get(len_at)?) {
+                return Self::valid_name(name).map(|s| (len_at - 1, s));
+            }
+        }
+        let decode = |i: usize| {
+            if raw.get(i) != Some(&2) {
+                return None;
+            }
+            let len = usize::from(*raw.get(i + 1)?);
+            Self::valid_name(raw.get(i + 2..i + 2 + len)?).map(|name| (i, name))
         };
-        self.raw.len() - name.len() - 2
+        // 23 02 <two bytes> 02 <length> <name> [extra fields].
+        for (offset, field) in raw[start..].windows(5).enumerate() {
+            if field.starts_with(&[0x23, 2]) && field[4] == 2 {
+                return decode(start + offset + 4);
+            }
+        }
+        // Legacy adverts and synthetic frames end at the name.
+        (ADVERT_ACCOUNT_HASH_RANGE.end..raw.len())
+            .find_map(|i| decode(i).filter(|(_, name)| i + 2 + name.len() == raw.len()))
+    }
+
+    fn valid_name(bytes: &[u8]) -> Option<&str> {
+        let value = std::str::from_utf8(bytes).ok()?;
+        (!value.trim().is_empty() && !value.chars().any(char::is_control)).then_some(value)
+    }
+
+    fn model_tail_start(&self) -> usize {
+        self.model_field()
+            .map_or(self.raw.len(), |(offset, _)| offset)
     }
 
     /// The raw bytes.
@@ -382,24 +418,24 @@ impl Advert {
         &self.raw
     }
 
-    /// KCP listener port inside the advert.
-    ///
-    /// Confirmed against three separate captures: the two bytes here are 35863 in
-    /// every one, and 35863 is the port the phone's lyra link was running on at the
-    /// same time. The surrounding grammar is not fully decoded — these bytes sit
-    /// inside a length-delimited field whose remaining content is unexplained — so
-    /// this is exposed as a fixed offset with a length guard rather than parsed.
-    ///
-    /// It matters because the addresses the channels use are agreed inside the
-    /// encrypted link; this port is the one piece of connection information the
-    /// phone publishes in the clear.
+    fn port_offset(&self) -> usize {
+        if self.raw.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
+            return ComputerAdvert::HEAD_LEN + ComputerAdvert::LINK_PORT_IN_CAPABILITIES.start;
+        }
+        // The first capability block varies in length by HyperOS version.
+        if let Some(&len) = self.raw.get(10) {
+            let field = 11 + usize::from(len);
+            if self.raw.get(field..field + 3) == Some(&[0x0a, 3, 1]) {
+                return field + 3;
+            }
+        }
+        LINK_PORT_OFFSET
+    }
+
+    /// KCP listener port following the variable-length capability block.
     #[must_use]
     pub fn link_port(&self) -> Option<u16> {
-        let offset = if self.raw.starts_with(&[0x00, 0x40, TYPE_COMPUTER]) {
-            ComputerAdvert::HEAD_LEN + ComputerAdvert::LINK_PORT_IN_CAPABILITIES.start
-        } else {
-            LINK_PORT_OFFSET
-        };
+        let offset = self.port_offset();
         let bytes = self.raw.get(offset..offset + 2)?;
         let port = u16::from_be_bytes([bytes[0], bytes[1]]);
         // Port 0 is not something a peer listens on; treat it as absent.
@@ -424,31 +460,10 @@ impl Advert {
         ]
     }
 
-    /// The model name at the end of the advert, if the layout looks as expected.
-    ///
-    /// The name is stored as one length byte followed by that many ASCII bytes,
-    /// immediately before the end of the payload.
+    /// Model or owner-defined name from a length-delimited UTF-8 attribute.
     #[must_use]
     pub fn model_name(&self) -> Option<&str> {
-        let end = self.raw.len();
-        let mut start = end;
-        while start > 0 {
-            let byte = self.raw[start - 1];
-            let printable = byte.is_ascii_graphic() || byte == b' ';
-            if !printable || end - start >= MAX_MODEL_NAME {
-                break;
-            }
-            start -= 1;
-        }
-        let run = &self.raw[start..end];
-        if run.is_empty() || start == 0 {
-            return None;
-        }
-        // The length byte precedes the run and must agree with its length.
-        if usize::from(self.raw[start - 1]) != run.len() {
-            return None;
-        }
-        std::str::from_utf8(run).ok()
+        self.model_field().map(|(_, name)| name)
     }
 }
 
@@ -697,6 +712,23 @@ mod tests {
         // The vendor app logs `new uid_hash A1B2` for this account.
         let advert = Advert::from_base64(SAMPLE_B64).expect("decodes");
         assert_eq!(advert.account_hash(), [0xA1, 0xB2]);
+    }
+
+    #[test]
+    fn variable_capabilities_utf8_and_trailing_attributes() {
+        let mut bytes = Advert::from_base64(SAMPLE_B64).unwrap().as_bytes()[..34].to_vec();
+        bytes[10] = 9;
+        bytes.insert(19, 0x20);
+        let name = "测试的Xiaomi Pad 6 Pro";
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&[0x26, 1, 4]);
+        let advert = Advert::from_bytes(bytes).unwrap();
+        assert_eq!(advert.link_port(), Some(35863));
+        assert_eq!(advert.model_name(), Some(name));
+        let new = advert.rebadge(advert.device_id(), [0, 0], "平板");
+        assert_eq!(new.model_name(), Some("平板"));
+        assert!(new.as_bytes().ends_with(&[0x26, 1, 4]));
     }
 
     #[test]

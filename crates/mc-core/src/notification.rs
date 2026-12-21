@@ -163,6 +163,31 @@ pub fn display_name_for_package(package: &str) -> Option<&'static str> {
         .find_map(|(pkg, name)| (*pkg == package).then_some(*name))
 }
 
+/// None keeps the legacy "all same-account devices" behavior. An explicit
+/// map is a fixed selection, including the empty selection. Names are for
+/// offline display only. IDs are matched after same-account authentication.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct NotificationSources(pub Option<std::collections::BTreeMap<String, String>>);
+
+impl NotificationSources {
+    /// Whether this device is included in the user's selection.
+    #[must_use]
+    pub fn includes(&self, did: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|ids| ids.contains_key(&did.to_ascii_uppercase()))
+    }
+
+    /// An empty explicit selection never means all devices.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(std::collections::BTreeMap::is_empty)
+    }
+}
+
 /// Validates whether `package` has a safe Android package name shape.
 #[must_use]
 pub fn is_valid_package_name(package: &str) -> bool {
@@ -346,6 +371,51 @@ impl NotificationSubscriptionConfig {
             return custom.to_owned();
         }
         display_name_for_package(trimmed).map_or_else(|| trimmed.to_owned(), str::to_owned)
+    }
+}
+
+/// An explicit per-phone selection. Empty means receive no notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneAppSelection {
+    /// Last display name, so offline phones can still be edited.
+    pub device_name: String,
+    /// Saved choices, including unchecked items imported from the phone.
+    pub apps: Vec<NotificationAppEntry>,
+}
+
+/// Device IDs are normalized to uppercase. Missing keys inherit the global list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NotificationProfiles(pub std::collections::BTreeMap<String, PhoneAppSelection>);
+
+impl NotificationProfiles {
+    /// Use exactly the checked packages on customized devices.
+    #[must_use]
+    pub fn config_for<'a>(
+        &self,
+        did: &str,
+        defaults: &'a NotificationSubscriptionConfig,
+    ) -> std::borrow::Cow<'a, NotificationSubscriptionConfig> {
+        match self.0.get(&did.to_ascii_uppercase()) {
+            None => std::borrow::Cow::Borrowed(defaults),
+            Some(saved) => std::borrow::Cow::Owned(NotificationSubscriptionConfig {
+                auto_copy_verify_code: defaults.auto_copy_verify_code,
+                include_recent_apps: false,
+                apps: saved.apps.clone(),
+            }),
+        }
+    }
+
+    /// Reject late, already queued notifications after the selection changes.
+    #[must_use]
+    pub fn permits(&self, did: &str, package: &str) -> bool {
+        self.0.get(&did.to_ascii_uppercase()).is_none_or(|saved| {
+            is_valid_package_name(package.trim())
+                && saved
+                    .apps
+                    .iter()
+                    .any(|app| app.enabled && app.package.trim() == package.trim())
+        })
     }
 }
 
@@ -1114,6 +1184,22 @@ impl NotificationDeduplicator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sources_preserve_all_none_or_fixed_selection() {
+        let mut sources = super::NotificationSources::default();
+        assert!(sources.includes("ABCD") && !sources.is_empty());
+        sources.0 = Some(std::collections::BTreeMap::new());
+        assert!(sources.is_empty() && !sources.includes("ABCD"));
+        sources
+            .0
+            .as_mut()
+            .unwrap()
+            .insert("ABCD".into(), "Phone".into());
+        let json = serde_json::to_string(&sources).unwrap();
+        let restored: super::NotificationSources = serde_json::from_str(&json).unwrap();
+        assert!(restored.includes("abcd") && !restored.includes("ffff"));
+    }
+
     use super::*;
 
     #[test]
@@ -1170,6 +1256,46 @@ mod tests {
         assert_eq!(msg.title, "Alice");
         assert_eq!(msg.content, "Hello from lockscreen");
         assert!(msg.is_displayable());
+    }
+
+    #[test]
+    fn device_profiles_separate_defaults_empty_and_custom_and_survive_reload() {
+        use super::{NotificationProfiles, NotificationSubscriptionConfig, PhoneAppSelection};
+        let defaults = NotificationSubscriptionConfig {
+            include_recent_apps: true,
+            ..Default::default()
+        };
+        let mut rules = NotificationProfiles::default();
+        let app = defaults.apps[0].clone();
+        rules.0.insert(
+            "AA".into(),
+            PhoneAppSelection {
+                device_name: "A".into(),
+                apps: vec![app.clone()],
+            },
+        );
+        rules.0.insert(
+            "BB".into(),
+            PhoneAppSelection {
+                device_name: "B".into(),
+                apps: vec![],
+            },
+        );
+        let rules: NotificationProfiles =
+            serde_json::from_str(&serde_json::to_string(&rules).unwrap()).unwrap();
+        assert_eq!(
+            rules.config_for("aa", &defaults).enabled_packages(),
+            std::slice::from_ref(&app.package)
+        );
+        assert!(!rules.config_for("AA", &defaults).include_recent_apps);
+        assert_eq!(
+            rules.config_for("bb", &defaults).enabled_packages(),
+            Vec::<String>::new()
+        );
+        assert!(!rules.permits("BB", &app.package));
+        assert!(rules.permits("aa", &app.package));
+        assert!(!rules.permits("AA", &defaults.apps[1].package));
+        assert_eq!(*rules.config_for("CC", &defaults), defaults);
     }
 
     #[test]

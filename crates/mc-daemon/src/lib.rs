@@ -105,6 +105,15 @@ pub enum NativeEvent {
         /// Full decoded UTF-8 clipboard text (for external host pasteboard integration).
         text: String,
     },
+    /// Text arrived, but the system pasteboard rejected the write.
+    ClipboardWriteFailed {
+        /// Source device short ID.
+        source_did: String,
+        /// Full text available for a manual retry.
+        text: String,
+        /// Short preview for the history list.
+        preview: String,
+    },
     /// Local clipboard update was pushed to a connected peer.
     ClipboardSent {
         /// Local pasteboard sequence counter.
@@ -151,6 +160,9 @@ pub enum NativeEvent {
         timestamp: i64,
         /// Optional extracted verification code.
         verify_code: Option<String>,
+        /// None when the host must perform the local-only copy.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verify_code_copied: Option<bool>,
     },
     /// Cross-device notification subscription state changed.
     NotificationSyncStateChanged {

@@ -27,6 +27,18 @@ pub trait Pasteboard {
     /// Reads the current plain UTF-8 text from the clipboard, if any.
     fn read_text(&self) -> io::Result<Option<String>>;
 
+    /// Recheck a digest hit because another program may have replaced the text
+    /// between polls, including with an image or an empty clipboard.
+    fn still_contains(&self, text: &str) -> bool {
+        self.read_text().ok().flatten().as_deref() == Some(text)
+    }
+
+    /// A platform may recover a just-received phone copy if a known clipboard
+    /// sync utility replayed the exact previous text. Never replace a new copy.
+    fn restore_replayed_text(&self, _previous: &str, _received: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Replaces the clipboard content with plain UTF-8 text.
     fn write_text(&self, text: &str) -> io::Result<()>;
 
@@ -174,6 +186,11 @@ impl NoopPasteboard {
 }
 
 impl Pasteboard for NoopPasteboard {
+    fn still_contains(&self, _text: &str) -> bool {
+        // The external host owns the clipboard. Only its last digest is known.
+        true
+    }
+
     fn read_text(&self) -> io::Result<Option<String>> {
         Ok(None)
     }
@@ -217,82 +234,71 @@ pub type SystemPasteboard = NoopPasteboard;
 pub struct WindowsPasteboard;
 
 #[cfg(windows)]
+static OWNER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+static REPLAY_OWNER: std::sync::OnceLock<fn(isize) -> bool> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
 impl WindowsPasteboard {
+    /// The GUI host can identify its known clipboard sync utility by HWND.
+    /// Hosts without this filter never replay a phone write.
+    pub fn set_replay_owner_filter(check: fn(isize) -> bool) {
+        let _ = REPLAY_OWNER.set(check);
+    }
+
+    /// The host's long-lived, message-pumping window owns clipboard writes.
+    /// Clear this before the host window is destroyed.
+    pub fn set_owner_window(hwnd: isize) {
+        OWNER.store(hwnd, std::sync::atomic::Ordering::Release);
+    }
+
     /// Creates a handle to the Windows clipboard.
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Opens the Win32 clipboard with brief sleeps between bursts so transient
-    /// locks from browsers, RDP, or screenshot tools do not drop sync events.
-    fn open_with_retry() -> io::Result<clipboard_win::Clipboard> {
+    fn open_with_retry(writing: bool) -> io::Result<clipboard_win::Clipboard> {
         use std::time::Duration;
-        let mut last_err = None;
-        for attempt in 0..8_u32 {
-            match clipboard_win::Clipboard::new_attempts(5) {
+        // Reads run every poll. Give incoming writes a longer grace period
+        // when a clipboard manager or another app temporarily owns the lock.
+        let retries = if writing { 12 } else { 7 };
+        for attempt in 0..=retries {
+            let hwnd = if writing {
+                OWNER.load(std::sync::atomic::Ordering::Acquire)
+            } else {
+                0
+            };
+            match clipboard_win::Clipboard::new_for(hwnd as _) {
                 Ok(clip) => return Ok(clip),
-                Err(error) => {
-                    last_err = Some(error);
-                    if attempt < 7 {
-                        std::thread::sleep(Duration::from_millis(8));
-                    }
+                Err(error) if attempt == retries => {
+                    return Err(io::Error::other(format!(
+                        "cannot open the clipboard: {error}"
+                    )));
+                }
+                Err(_) => {
+                    let delay = if writing {
+                        (5_u64 << attempt.min(4)).min(60)
+                    } else {
+                        8
+                    };
+                    std::thread::sleep(Duration::from_millis(delay));
                 }
             }
         }
-        Err(io::Error::other(format!(
-            "cannot open the clipboard: {}",
-            last_err.map_or_else(|| "busy".to_owned(), |e| e.to_string())
-        )))
-    }
-}
-
-#[cfg(windows)]
-impl Pasteboard for WindowsPasteboard {
-    fn read_text(&self) -> io::Result<Option<String>> {
-        use clipboard_win::{Getter, formats};
-        let _clip = Self::open_with_retry()?;
-        let mut text = String::new();
-        match formats::Unicode.read_clipboard(&mut text) {
-            Ok(_) if text.is_empty() => Ok(None),
-            Ok(_) => Ok(Some(text)),
-            // A non-text clipboard (image, file list) reads as empty.
-            Err(_) => Ok(None),
-        }
+        unreachable!()
     }
 
-    fn write_text(&self, text: &str) -> io::Result<()> {
-        use clipboard_win::{Setter, formats};
-        let _clip = Self::open_with_retry()?;
-        formats::Unicode
-            .write_clipboard(&text)
-            .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))
+    fn write_verified(text: &str, local_only: bool) -> io::Result<()> {
+        let _clip = Self::open_with_retry(true)?;
+        Self::write_open(text, local_only)
     }
 
-    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
-        use clipboard_win::{Setter, formats, raw};
-        const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
-        let _clip = Self::open_with_retry()?;
-        formats::Unicode
-            .write_clipboard(&text)
-            .map_err(|error| io::Error::other(format!("cannot write the clipboard: {error}")))?;
-        // The clipboard is still open, so the marker can be added beside the
-        // text. Windows and clipboard-history-aware apps honour this format by
-        // keeping the content out of history and cloud sync; `is_sensitive`
-        // reads it back as "do not broadcast".
-        if let Some(format) = raw::register_format(EXCLUDE) {
-            let _ = raw::set_without_clear(format.get(), &1_u32.to_le_bytes());
-        }
-        Ok(())
-    }
-
-    fn is_sensitive(&self) -> bool {
+    fn sensitive_open() -> bool {
         use clipboard_win::{Getter, formats, raw};
         const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
         const INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
-        let Ok(_clip) = Self::open_with_retry() else {
-            return false;
-        };
         if let Some(format) = raw::register_format(EXCLUDE)
             && raw::is_format_avail(format.get())
         {
@@ -315,6 +321,92 @@ impl Pasteboard for WindowsPasteboard {
             }
         }
         false
+    }
+
+    fn write_open(text: &str, local_only: bool) -> io::Result<()> {
+        use clipboard_win::{Getter, formats, options::NoClear, raw};
+        if text.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedded NUL in clipboard text",
+            ));
+        }
+        let exclude = if local_only {
+            Some(
+                raw::register_format("ExcludeClipboardContentFromMonitorProcessing")
+                    .ok_or_else(|| io::Error::other("cannot register clipboard privacy marker"))?,
+            )
+        } else {
+            None
+        };
+        raw::empty().map_err(|e| io::Error::other(format!("cannot empty clipboard: {e}")))?;
+        // Publish the local-only flag first, so a failed marker cannot leave
+        // an unprotected verification code in history or cloud sync.
+        if let Some(format) = exclude {
+            raw::set_without_clear(format.get(), &1_u32.to_le_bytes())
+                .map_err(|e| io::Error::other(format!("cannot mark clipboard private: {e}")))?;
+        }
+        raw::set_string_with(text, NoClear)
+            .map_err(|e| io::Error::other(format!("cannot write clipboard: {e}")))?;
+        // Check our own CF_UNICODETEXT while we still hold the clipboard.
+        // A different user copy after release must always win.
+        let mut written = String::new();
+        formats::Unicode
+            .read_clipboard(&mut written)
+            .map_err(|e| io::Error::other(format!("cannot verify clipboard: {e}")))?;
+        if written != text {
+            return Err(io::Error::other("clipboard text did not round-trip"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Pasteboard for WindowsPasteboard {
+    fn read_text(&self) -> io::Result<Option<String>> {
+        use clipboard_win::{Getter, formats};
+        let _clip = Self::open_with_retry(false)?;
+        let mut text = String::new();
+        match formats::Unicode.read_clipboard(&mut text) {
+            Ok(_) if text.is_empty() => Ok(None),
+            Ok(_) => Ok(Some(text)),
+            // A non-text clipboard (image, file list) reads as empty.
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn write_text(&self, text: &str) -> io::Result<()> {
+        Self::write_verified(text, false)
+    }
+
+    fn write_text_local_only(&self, text: &str) -> io::Result<()> {
+        Self::write_verified(text, true)
+    }
+
+    fn restore_replayed_text(&self, previous: &str, received: &str) -> io::Result<bool> {
+        use clipboard_win::{Getter, formats};
+        // Check ownership, privacy markers and content again under one lock.
+        // A new copy between polling and this point must not be overwritten.
+        let _clip = Self::open_with_retry(true)?;
+        let known_replay_owner = REPLAY_OWNER.get().is_some_and(|check| {
+            clipboard_win::get_owner().is_some_and(|hwnd| check(hwnd.as_ptr() as isize))
+        });
+        if !known_replay_owner || Self::sensitive_open() {
+            return Ok(false);
+        }
+        let mut actual = String::new();
+        if formats::Unicode.read_clipboard(&mut actual).is_err() || actual != previous {
+            return Ok(false);
+        }
+        Self::write_open(received, false)?;
+        Ok(true)
+    }
+
+    fn is_sensitive(&self) -> bool {
+        let Ok(_clip) = Self::open_with_retry(false) else {
+            return true;
+        };
+        Self::sensitive_open()
     }
 }
 

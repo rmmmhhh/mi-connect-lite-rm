@@ -691,6 +691,7 @@ fn push_event(
                 }
             }
             NativeEvent::ClipboardReceived { .. }
+            | NativeEvent::ClipboardWriteFailed { .. }
             | NativeEvent::ClipboardSent { .. }
             | NativeEvent::TrustAuthRequest { .. }
             | NativeEvent::PhoneNotificationReceived { .. }

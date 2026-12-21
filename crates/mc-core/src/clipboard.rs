@@ -174,8 +174,84 @@ pub fn should_auto_connect(
         && now >= retry.next_retry_at
 }
 
+/// Independent deadlines for devices sharing one local clipboard.
+#[derive(Default)]
+pub struct MeshGroup {
+    /// Normalized device IDs confirmed by the receiver.
+    pub active: std::collections::BTreeSet<String>,
+    /// Monotonic handshake start times per device.
+    pub pending: std::collections::BTreeMap<String, f64>,
+    /// Retry schedules for offline devices.
+    pub retries: std::collections::BTreeMap<String, ClipboardRetryState>,
+}
+
+impl MeshGroup {
+    /// A slow device must never block an unrelated connection.
+    #[must_use]
+    pub fn ready(&self, id: &str, now: f64) -> bool {
+        let id = id.to_ascii_uppercase();
+        !self.active.contains(&id)
+            && !self.pending.contains_key(&id)
+            && self
+                .retries
+                .get(&id)
+                .is_none_or(|state| now >= state.next_retry_at)
+    }
+    /// Record a confirmed connection, independent of reply order.
+    pub fn synced(&mut self, id: &str) {
+        let id = id.to_ascii_uppercase();
+        self.pending.remove(&id);
+        self.retries.remove(&id);
+        if !id.is_empty() {
+            self.active.insert(id);
+        }
+    }
+    /// Only the device that actually went away needs to reconnect.
+    pub fn lost(&mut self, id: &str, now: f64) {
+        let id = id.to_ascii_uppercase();
+        if self.active.remove(&id) {
+            self.retries
+                .entry(id)
+                .or_default()
+                .apply(ClipboardRetryEvent::PeerDisconnected, now);
+        }
+    }
+    /// Expire unanswered Hello messages without closing healthy links.
+    pub fn expire(&mut self, now: f64) -> Vec<String> {
+        let mut expired = Vec::new();
+        self.pending.retain(|id, start| {
+            if now - *start < 8.0 {
+                return true;
+            }
+            self.retries
+                .entry(id.clone())
+                .or_default()
+                .apply(ClipboardRetryEvent::ConnectFailed, now);
+            expired.push(id.clone());
+            false
+        });
+        expired
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_mesh_retry_does_not_drop_live_devices() {
+        let mut group = super::MeshGroup::default();
+        for id in ["A", "B", "C"] {
+            group.pending.insert(id.to_owned(), 0.0);
+        }
+        group.synced("c");
+        group.synced("A");
+        assert_eq!(group.expire(8.1), ["B"]);
+        assert!(!group.ready("B", 8.2));
+        assert!(group.ready("B", 200.0));
+        group.lost("a", 9.0);
+        assert!(group.active.contains("C"));
+        assert!(!group.ready("C", 200.0));
+    }
+
     use super::*;
 
     #[test]
