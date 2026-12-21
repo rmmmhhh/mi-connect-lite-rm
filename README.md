@@ -32,11 +32,35 @@
 
 ## 界面预览
 
-| 右键发送，选择接收设备 | 按设备选择通知应用 |
-| --- | --- |
-| <img src="pic/windows-send-to.png" width="550" alt="左侧显示待发送文件，右侧显示可选设备"> | <img src="pic/windows-notification-apps.png" width="280" alt="为单台手机勾选需要同步通知的应用"> |
+截图使用示例设备和账号，点击图片可查看原图。
 
-截图使用示例设备和应用名单。Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩展。遇到这种情况，请使用经典右键菜单或「互传」页发送文件。
+### 右键发送
+
+在资源管理器中右键选中文件，居中窗口会列出附近设备。左侧核对文件名，点击右侧的设备即可发送。
+
+<p align="center">
+  <a href="pic/windows-send-to.png"><img src="pic/windows-send-to.png" width="760" alt="右键发送窗口，左侧是旅行计划 PDF，右侧可选择电脑 EMM 或 Redmi K70 Pro"></a>
+</p>
+
+Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩展。遇到这种情况，请使用经典右键菜单或「互传」页发送文件。
+
+### 文件互传与剪贴板
+
+| 切换设备与拖拽发送 | 跨设备剪贴板与同步记录 |
+| :---: | :---: |
+| [<img src="pic/windows-share.png" width="390" alt="互传页显示手机和平板，可切换首选设备或拖入文件">](pic/windows-share.png) | [<img src="pic/windows-clipboard.png" width="390" alt="剪贴板页显示两台已连接设备、双向同步开关和最近同步记录">](pic/windows-clipboard.png) |
+
+### 手机通知
+
+| 选择要接收通知的设备 | 为每台设备勾选应用 |
+| :---: | :---: |
+| [<img src="pic/windows-settings.png" width="390" alt="手机通知设置中只勾选手机，保留平板未选中">](pic/windows-settings.png) | [<img src="pic/windows-notification-apps.png" width="390" alt="应用列表中已勾选短信、微信、飞书和美团外卖">](pic/windows-notification-apps.png) |
+
+### 账号与设备连接状态
+
+| 浅色模式 | 深色模式 |
+| :---: | :---: |
+| [<img src="pic/windows-account.png" width="390" alt="浅色账号页展示小米账号登录状态和两台同账号设备">](pic/windows-account.png) | [<img src="pic/windows-account-dark.png" width="390" alt="深色账号页展示手机和平板的同步连接状态">](pic/windows-account-dark.png) |
 
 [安装、升级与移除](tools/windows/test-package/测试说明.txt) · [本地构建](tools/windows/test-package/README.md) · [Windows 客户端文档](apps/desktop-gpui/README.md)
 
@@ -106,16 +130,7 @@
 
 > macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
-<details>
-<summary>Windows 11 界面截图</summary>
-
-| 互传 | 设置 |
-| --- | --- |
-| <img src="pic/windows-share.png" alt="Windows 面板：互传页" width="280"> | <img src="pic/windows-settings.png" alt="Windows 面板：设置页" width="280"> |
-| **剪贴板** | **账号** |
-| <img src="pic/windows-clipboard.png" alt="Windows 面板：剪贴板页" width="280"> | <img src="pic/windows-account.png" alt="Windows 面板：账号页" width="280"> |
-
-</details>
+[查看 Windows 多设备版界面预览](#界面预览)
 
 ## 上游版本与其他平台
 
