@@ -3052,160 +3052,69 @@ mod tests {
         assert!(decoded > 0, "no frames decoded");
     }
 
-    /// End to end through Media Foundation with no phone: the system's own
-    /// H.264 encoder makes a stream from synthetic NV12 frames, the decoder
-    /// under test turns it back into pictures of the expected size.
+    /// Exercise the Windows decoder even on machines where the optional
+    /// encoder cannot be initialized. These synthetic Annex B keyframes are
+    /// black above y=64 and white below it. Generated with ffmpeg:
+    /// -f lavfi -i color=black:s=64x128:r=30,drawbox=0:64:64:64:white:fill
+    /// -frames:v 2 -c:v libx264 -preset ultrafast -tune zerolatency
+    /// -x264-params keyint=1:threads=1 -bsf:v filter_units=remove_types=6 -f h264
     #[test]
-    fn decodes_a_stream_made_by_the_system_encoder() {
-        let (width, height) = (64_u32, 128_u32);
-        let annex_b = match unsafe { encode_test_frames(width, height, 4) } {
-            Ok(units) => units,
-            Err(error) => {
-                eprintln!("encoder unavailable, skipped: {error}");
-                return;
-            }
-        };
-        assert!(
-            annex_b.len() >= 2,
-            "the encoder produced {} units",
-            annex_b.len()
-        );
-        let decoded = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fn decodes_h264_and_preserves_dark_and_light_regions() {
+        // Alternate idr_pic_id so adjacent pictures have distinct boundaries.
+        const KEYFRAMES: [&[u8]; 2] = [
+            &[
+                0, 0, 0, 1, 103, 66, 192, 10, 220, 65, 27, 1, 16, 0, 0, 3, 0, 16, 0, 0, 3, 3, 200,
+                241, 34, 120, 0, 0, 0, 1, 104, 206, 15, 200, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0,
+                9, 2, 201, 201, 201, 215, 93, 117, 215, 93, 117, 215, 93, 117, 214, 40, 0, 10, 10,
+                95, 125, 245, 215, 93, 117, 215, 93, 117, 215, 93, 120,
+            ],
+            &[
+                0, 0, 0, 1, 103, 66, 192, 10, 220, 65, 27, 1, 16, 0, 0, 3, 0, 16, 0, 0, 3, 3, 200,
+                241, 34, 120, 0, 0, 0, 1, 104, 206, 15, 200, 0, 0, 1, 101, 136, 130, 2, 168, 152,
+                160, 0, 41, 239, 39, 39, 39, 93, 117, 215, 93, 117, 215, 93, 117, 215, 88, 160, 0,
+                51, 165, 125, 247, 215, 93, 117, 215, 93, 117, 215, 93, 117, 224,
+            ],
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let errors = tx.clone();
         let decoder = Decoder::spawn(
-            width,
-            height,
+            64,
+            128,
             (540, 1200),
-            {
-                let decoded = Arc::clone(&decoded);
-                Arc::new(move |frame: Frame| decoded.lock().unwrap().push(frame))
-            },
-            {
-                let errors = Arc::clone(&errors);
-                Arc::new(move |error: String| errors.lock().unwrap().push(error))
-            },
+            Arc::new(move |frame| tx.send(Ok(frame)).unwrap()),
+            Arc::new(move |error| errors.send(Err(error)).unwrap()),
         );
-        for unit in &annex_b {
-            assert!(decoder.send(Command::Feed(unit.clone())));
-        }
-        // Let the worker drain; Stop joins.
-        drop(decoder);
-        let decoded = decoded.lock().unwrap();
-        assert!(
-            !decoded.is_empty(),
-            "no frames decoded from {} units; errors {:?}",
-            annex_b.len(),
-            errors.lock().unwrap()
-        );
-        assert_eq!((decoded[0].width, decoded[0].height), (64, 128));
-        assert_eq!(decoded[0].bgra.len(), 64 * 128 * 4);
-        assert!(decoded.iter().all(|f| f.bgra.iter().any(|b| *b != 0)));
-    }
-
-    /// Encodes synthetic frames with `CLSID_CMSH264EncoderMFT` (test only).
-    unsafe fn encode_test_frames(
-        width: u32,
-        height: u32,
-        count: usize,
-    ) -> Result<Vec<VideoAccessUnit>> {
-        unsafe {
-            use windows::Win32::Media::MediaFoundation::{
-                CMSH264EncoderMFT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-                MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-            };
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let transform: IMFTransform =
-                CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?;
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            input.SetUINT64(
-                &MF_MT_FRAME_SIZE,
-                (u64::from(width) << 32) | u64::from(height),
-            )?;
-            input.SetUINT64(&MF_MT_FRAME_RATE, (30_u64 << 32) | 1)?;
-            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            transform.SetInputType(0, &input, 0)?;
-            let output = transform.GetOutputAvailableType(0, 0)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, 2_000_000)?;
-            transform.SetOutputType(0, &output, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let mut units = Vec::new();
-            let mut encode = |sample: IMFSample, end: bool| -> Result<()> {
-                if !end {
-                    transform.ProcessInput(0, &sample, 0)?;
-                } else {
-                    transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-                }
-                loop {
-                    let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                        dwStreamID: 0,
-                        pSample: std::mem::ManuallyDrop::new(None),
-                        dwStatus: 0,
-                        pEvents: std::mem::ManuallyDrop::new(None),
-                    }];
-                    let mut status = 0_u32;
-                    let result = transform.ProcessOutput(0, &mut buffers, &mut status);
-                    let sample = std::mem::ManuallyDrop::take(&mut buffers[0].pSample);
-                    std::mem::drop(std::mem::ManuallyDrop::take(&mut buffers[0].pEvents));
-                    match result {
-                        Ok(()) => {
-                            let Some(sample) = sample else { continue };
-                            let buffer = sample.ConvertToContiguousBuffer()?;
-                            let mut source: *mut u8 = std::ptr::null_mut();
-                            let mut length = 0_u32;
-                            buffer.Lock(&mut source, None, Some(&mut length))?;
-                            let bytes =
-                                std::slice::from_raw_parts(source, length as usize).to_vec();
-                            buffer.Unlock()?;
-                            units.push(VideoAccessUnit {
-                                codec: VideoCodec::H264,
-                                pts_90khz: None,
-                                is_keyframe: false,
-                                annex_b: bytes,
-                            });
-                        }
-                        Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            return Ok(());
-                        }
-                        Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            let fresh = transform.GetOutputAvailableType(0, 0)?;
-                            transform.SetOutputType(0, &fresh, 0)?;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            };
-            for index in 0..count {
-                let sample = MFCreateSample()?;
-                let buffer = MFCreateMemoryBuffer(width * height * 3 / 2)?;
-                {
-                    let mut target: *mut u8 = std::ptr::null_mut();
-                    buffer.Lock(&mut target, None, None)?;
-                    let plane_y = width as usize * height as usize;
-                    for (i, byte) in std::slice::from_raw_parts_mut(target, plane_y + plane_y / 2)
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        *byte = if i < plane_y {
-                            (index as u8 * 60).wrapping_add((i % 251) as u8)
-                        } else {
-                            128
-                        };
-                    }
-                    buffer.Unlock()?;
-                }
-                buffer.SetCurrentLength(width * height * 3 / 2)?;
-                sample.AddBuffer(&buffer)?;
-                sample.SetSampleTime(index as i64 * 333_333)?;
-                encode(sample, false)?;
+        // Allow for MFT buffering. The worker may discard superseded frames.
+        for index in 0..30 {
+            if !decoder.send(Command::Feed(VideoAccessUnit {
+                codec: VideoCodec::H264,
+                pts_90khz: Some(index * 3000),
+                is_keyframe: true,
+                annex_b: KEYFRAMES[(index % 2) as usize].to_vec(),
+            })) {
+                break;
             }
-            encode(MFCreateSample()?, true)?;
-            MFShutdown().ok();
-            CoUninitialize();
-            Ok(units)
         }
+        drop(decoder);
+        let mut frames = 0;
+        for result in rx {
+            let frame = result.expect("H.264 decoder failed");
+            assert_eq!((frame.width, frame.height), (64, 128));
+            assert_eq!(frame.bgra.len(), 64 * 128 * 4);
+            let rgb_at = |y: usize| {
+                let offset = (64 * y + 32) * 4;
+                &frame.bgra[offset..offset + 3]
+            };
+            assert!(
+                rgb_at(32).iter().all(|&b| b < 16),
+                "expected black upper half"
+            );
+            assert!(
+                rgb_at(96).iter().all(|&b| b > 239),
+                "expected white lower half"
+            );
+            frames += 1;
+        }
+        assert!(frames > 0, "Media Foundation returned no H.264 frames");
     }
 }
