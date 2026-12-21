@@ -1,18 +1,49 @@
-# MiConnectLite · Windows 多设备测试版
+# MiConnectLite · Windows 多设备版
 
-> 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
+在 Windows 上给小米手机或平板发文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-本分支基于 [CakeAL/mi-connect-lite v0.2.1](https://github.com/CakeAL/mi-connect-lite/tree/v0.2.1)，主要面向 Windows 11 x64。使用自己的小米账号，已安装过其他版本时请先从托盘退出。
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.2/MiConnectLite-0.2.1-test.2-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.2/MiConnectLite-0.2.1-test.2-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/windows-multi-device-0.2.1-test.2)
 
-- 在互传页固定首选设备或快速切换。右键发送会在当前显示器中央打开独立窗口，点击目标设备后才开始传输。
-- 支持多台同账号设备同步剪贴板。在「设置 → 手机通知 → 设备与应用」中，分别选择每台设备要同步的应用。
-- 设备名称无法识别为手机或平板时，默认显示电脑图标。图标只用于展示。
+适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64** 测试。当前版本为 0.2.1 测试版 2，安装包和主程序均未签名。
 
-**[下载 Windows 11 x64 测试包](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/windows-multi-device-0.2.1-test.1)** · [测试说明](tools/windows/test-package/测试说明.txt) · [本地构建](tools/windows/test-package/README.md) · [Windows 客户端文档](apps/desktop-gpui/README.md)
+> [!WARNING]
+> **Windows 10 模拟器下投屏有问题。** 在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑收到了 1080 × 2340 的投屏配置，但没有显示手机画面。实体 Windows 10 电脑上的投屏效果尚未验证。
 
-| 右键发送（示例设备） | 单台设备通知应用（示例名单） |
+## 第一次使用
+
+1. **安装并打开。** 先从系统托盘退出旧版。下载 EXE，保留「添加经典右键菜单」，点击「安装并运行」。以后双击桌面的 `MiConnectLite.exe` 就能启动，点击任务栏右下角的橙色图标打开面板。
+2. **连接手机。** 电脑和手机接入同一局域网，手机亮屏并开启「小米互传」。在电脑的「互传」页点「刷新」，找到手机名称。
+3. **连接多台设备。** 在「账号」页扫码登录手机使用的小米账号。回到「互传」页，确认目标设备旁显示「同账号」，再按需开启通知同步。
+
+安装版只在桌面放一个 EXE 启动器。主程序和运行库位于 `%LOCALAPPDATA%\Programs\MiConnectLite`。换电脑时请分享上面的**安装包**。便携版需完整解压 ZIP，再运行其中的 `MiConnectLite.exe`。
+
+## 常用功能
+
+| 想做什么 | 操作方法 |
 | --- | --- |
-| <img src="pic/windows-send-to.png" width="510" alt="右键发送窗口"> | <img src="pic/windows-notification-apps.png" width="270" alt="按设备勾选通知应用"> |
+| 右键发文件或文件夹 | Windows 10 直接右键，Windows 11 按 `Shift + F10`，选择「发送到手机（MiConnectLite）」。窗口在当前显示器中央打开。左侧核对文件，点击右侧的目标设备就会开始发送。 |
+| 在手机和平板之间切换 | 在「互传」页点「下一台」或「切换设备」。常用设备可点「设为首选」。首选设备离线时快传会暂停，手动切换即可。 |
+| 从手机发到电脑 | 在手机分享面板选择「小米互传」，点电脑名称。电脑端可在「互传」页查看传输记录、打开接收目录。 |
+| 跨设备复制文字 | 在「剪贴板」页管理同步开关，默认开启。目前支持同账号设备间的短文本同步，单次最多 3072 字节。图片和长文本支持尚不完整。 |
+| 只收指定应用的通知 | 打开「设置 → 手机通知 → 设备与应用」，先选手机，再勾选应用并保存。每台手机可以用不同名单，首次同步需在手机端允许。 |
+| 查看手机画面 | 在设备旁点「投屏」，根据手机提示确认。如果显示「正在等待投屏画面」，说明电脑已收到投屏配置，还没有收到视频帧。 |
+
+无法识别为手机或平板的设备（例如 EMM）会显示电脑图标。发送前请核对设备名称。
+
+## 界面预览
+
+| 右键发送，选择接收设备 | 按设备选择通知应用 |
+| --- | --- |
+| <img src="pic/windows-send-to.png" width="550" alt="左侧显示待发送文件，右侧显示可选设备"> | <img src="pic/windows-notification-apps.png" width="280" alt="为单台手机勾选需要同步通知的应用"> |
+
+截图使用示例设备和应用名单。Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩展。遇到这种情况，请使用经典右键菜单或「互传」页发送文件。
+
+[安装、升级与移除](tools/windows/test-package/测试说明.txt) · [本地构建](tools/windows/test-package/README.md) · [Windows 客户端文档](apps/desktop-gpui/README.md)
+
+本分支基于 [CakeAL/mi-connect-lite v0.2.1](https://github.com/CakeAL/mi-connect-lite/tree/v0.2.1) 修改，属于非官方项目，与小米公司无隶属、合作或授权关系。
+
+---
+
 
 ## 上游项目介绍
 
@@ -86,17 +117,9 @@
 
 </details>
 
-## 下载
+## 上游版本与其他平台
 
-**[下载上游原版 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
-
-| 系统 | 架构 | Release 资产 |
-| --- | --- | --- |
-| macOS 14+ | Apple Silicon（arm64） | `MiConnectLite-<version>-macos-arm64.zip` |
-| macOS 14+ | Intel（x86_64） | `MiConnectLite-<version>-macos-x86_64.zip` |
-| Windows 11 | x86_64 | `MiConnectLite-<version>-windows-x86_64.zip` |
-
-macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验全部压缩包。
+如需 macOS 版或上游原版，请访问 [CakeAL/mi-connect-lite 的发布页](https://github.com/CakeAL/mi-connect-lite/releases/latest)。本分支的 Windows 多设备版请使用本文顶部的下载链接。
 
 ## 平台与构建
 
@@ -125,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 **GitHub Actions**：
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64 三份产物。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时构建并发布 macOS Apple Silicon、macOS Intel 和 Windows x86_64。它只做发布版本校验、三平台构建、产物校验与打包，以及不阻塞发布的 Windows 截图冒烟；Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）。手动 `workflow_dispatch` 只构建并上传工作流 artifact，不创建 Release。
 - 格式化、Clippy、Rust / Swift / Windows 无头测试与结构门禁保留在本地 `gate.ps1` / `scripts/check-structure.sh`，不随每次推送或标签发布自动运行。
 
 ## 文档
