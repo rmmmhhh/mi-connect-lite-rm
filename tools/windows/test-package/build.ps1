@@ -5,7 +5,7 @@ param(
     [string] $Output,
     [string] $Runtime,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$')]
-    [string] $Version = '0.2.1'
+    [string] $Version = '0.2.1-test.3'
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../../..").Path
@@ -28,6 +28,7 @@ $work = (New-Item -ItemType Directory -Path (Join-Path $Output ([guid]::NewGuid(
 $launcher = Join-Path $work 'DesktopLauncher.exe'
 & "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Windows.Forms.dll "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$launcher" "$PSScriptRoot\Launcher.cs"
 if ($LASTEXITCODE) { throw 'Desktop launcher build failed' }
+$fwResource = "/resource:$PSScriptRoot\..\setup-firewall.ps1,LanReceive.ps1"
 $payload = [ordered]@{
     'MiConnectLite.exe' = $Client
     'vcruntime140.dll' = $Runtime
@@ -44,7 +45,7 @@ try {
     }
 } finally { $zip.Dispose() }
 $out = Join-Path $Output "MiConnectLite-$Version-windows-x86_64-setup.exe"
-& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll "/win32manifest:$PSScriptRoot\app.manifest" "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$out" "/resource:$archive,Payload.zip" "/resource:$launcher,DesktopLauncher.exe" "$PSScriptRoot\TestPack.cs" /r:System.IO.Compression.dll
+& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /optimize+ /target:winexe /platform:x64 /r:System.Drawing.dll /r:System.Windows.Forms.dll "/win32manifest:$PSScriptRoot\app.manifest" "/win32icon:$repo\apps\desktop-gpui\assets\icon.ico" "/out:$out" "/resource:$archive,Payload.zip" "/resource:$launcher,DesktopLauncher.exe" $fwResource "$PSScriptRoot\TestPack.cs" /r:System.IO.Compression.dll
 if ($LASTEXITCODE) { throw 'Installer build failed' }
 $test = Start-Process -FilePath $out -WorkingDirectory $work -ArgumentList '--verify-package' -WindowStyle Hidden -Wait -PassThru
 if ($test.ExitCode) { throw "Installer verification failed: $($test.ExitCode)" }

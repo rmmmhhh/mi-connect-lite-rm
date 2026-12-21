@@ -1,10 +1,12 @@
 # MiConnectLite · Windows 多设备版
 
-在 Windows 上给小米手机或平板发文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
+在 Windows 上与小米手机或平板互传文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.2/MiConnectLite-0.2.1-test.2-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.2/MiConnectLite-0.2.1-test.2-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/windows-multi-device-0.2.1-test.2)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.3/MiConnectLite-0.2.1-test.3-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite/releases/download/windows-multi-device-0.2.1-test.3/MiConnectLite-0.2.1-test.3-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/windows-multi-device-0.2.1-test.3)
 
-适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64** 测试。当前版本为 0.2.1 测试版 2，安装包和主程序均未签名。
+**本次修复了手机向电脑互传文件时，因 Windows 防火墙拦截导致发送一直等待、电脑收不到文件的问题。** 请在可信局域网内[配置文件接收](#配置文件接收)。
+
+适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64** 测试。当前版本为 0.2.1 测试版 3，安装包和主程序均未签名。
 
 > [!WARNING]
 > **Windows 10 模拟器下投屏有问题。** 在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑收到了 1080 × 2340 的投屏配置，但没有显示手机画面。实体 Windows 10 电脑上的投屏效果尚未验证。
@@ -16,6 +18,15 @@
 3. **连接多台设备。** 在「账号」页扫码登录手机使用的小米账号。回到「互传」页，确认目标设备旁显示「同账号」，再按需开启通知同步。
 
 安装版只在桌面放一个 EXE 启动器。主程序和运行库位于 `%LOCALAPPDATA%\Programs\MiConnectLite`。换电脑时请分享上面的**安装包**。便携版需完整解压 ZIP，再运行其中的 `MiConnectLite.exe`。
+
+## 配置文件接收
+
+手机能发现电脑，但发送一直等待时，请先确认两台设备在同一局域网，并按以下步骤配置接收权限。
+
+- 首次安装时勾选「配置局域网文件接收」，通过 Windows 管理员确认后，选手机所在的可信 Wi-Fi 或以太网，点击「允许接收」。
+- 已安装用户可以重新打开新安装包，点「修复或撤销接收设置」，无需退出、重装或重新登录。新版安装版和便携版均可直接在主程序「设置 → 接收目录 → 配置接收防火墙」中配置或撤销。
+- 换网卡、网段或网络类别后可重新配置。请在移走或删除主程序前，使用「撤销本工具的设置」。不要在公共热点上允许接收。
+- 工具仅为所选程序、网卡、网络类别和 IPv4 网段添加入站规则。相同条件的其他网络也可能匹配。企业策略或自定义阻止规则请交由管理员处理。
 
 ## 常用功能
 
@@ -159,7 +170,7 @@ open target/macos/MiConnectLite.app
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 ```
 
-产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
+产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行请参考[配置文件接收](#配置文件接收)。
 
 **GitHub Actions**：
 

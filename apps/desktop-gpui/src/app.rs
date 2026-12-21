@@ -4924,6 +4924,21 @@ impl RootView {
             this.open_inbox();
             cx.notify();
         });
+        let configure_lan = cx.listener(|this, _, _window, cx| {
+            if !SERVICE_ENABLED.load(Ordering::SeqCst)
+                || NATIVE_DIALOG_ACTIVE.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            // The tray panel is topmost and would cover the elevated dialog.
+            this.request_close(cx);
+            std::thread::spawn(|| {
+                if crate::firewall::open().is_err() {
+                    crate::firewall::warn();
+                }
+                NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
+            });
+        });
         let toggle_launch = cx.listener(|this, _, _window, cx| {
             this.set_launch_at_login(!this.settings.launch_at_login);
             cx.notify();
@@ -5034,7 +5049,16 @@ impl RootView {
                         div()
                             .flex()
                             .flex_row()
-                            .justify_end()
+                            .justify_between()
+                            .flex_wrap()
+                            .child(ui::hyperlink_button(
+                                SharedString::from("settings-lan"),
+                                Some(ui::Icon::Settings),
+                                "配置接收防火墙",
+                                true,
+                                p,
+                                configure_lan,
+                            ))
                             .child(ui::hyperlink_button(
                                 SharedString::from("settings-open-inbox"),
                                 Some(ui::Icon::FolderOpen),
@@ -7978,6 +8002,10 @@ mod headless {
             view.settings.inbox_dir = Some("C:\\a".to_owned());
         });
         panel.open_tab(Tab::Settings);
+        let lan = panel.bounds("settings-lan");
+        let inbox = panel.bounds("settings-open-inbox");
+        assert!(right(lan) <= left(inbox) || bottom(lan) <= top(inbox));
+        assert!(left(lan) >= left(panel.bounds("card-inbox")));
         for key in ["card-name", "card-inbox", "card-service", "card-about"] {
             let card = panel.bounds(key);
             assert!(

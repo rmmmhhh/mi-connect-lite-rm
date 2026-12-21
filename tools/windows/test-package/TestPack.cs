@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Diagnostics;
+using System.ComponentModel;
+using System.Text;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
@@ -12,7 +14,57 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("MiConnectLite 多设备测试包")]
 [assembly: AssemblyProduct("MiConnectLite")]
-[assembly: AssemblyVersion("0.2.1.2")]
+[assembly: AssemblyVersion("0.2.1.3")]
+
+internal static class LanSettings {
+    const string Title = "MiConnectLite · 局域网接收";
+    internal static bool IsAdminTask(string[] args) {
+        return args.Length==2 && args[0]=="--configure-lan";
+    }
+
+    // Pass the original user's client location even when a different admin
+    // account approves UAC. Never launch the desktop client with that token.
+    internal static int Configure(string path) {
+        try {
+            if (!File.Exists(path)) throw new IOException("找不到主程序。请先安装，或将工具放在便携版主程序旁。");
+            var info=new ProcessStartInfo(Application.ExecutablePath,"--configure-lan \""+path+"\"") {
+                Verb="runas", UseShellExecute=true, WorkingDirectory=Environment.SystemDirectory
+            };
+            using (var p=Process.Start(info)) {
+                p.WaitForExit();
+                if (p.ExitCode!=0) throw new IOException("未完成接收配置。请检查管理员权限、网络和系统策略，稍后可单独修复。");
+            }
+            return 0;
+        } catch (Win32Exception e) {
+            if (e.NativeErrorCode==1223) return 2;
+            MessageBox.Show(e.Message,Title); return 1;
+        } catch (Exception e) { MessageBox.Show(e.Message,Title); return 1; }
+    }
+
+    internal static int Admin(string path) {
+        try {
+            // Both the script and its entry point are fixed resources. The path
+            // is data only, never interpolated into commands or script text.
+            var ps=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoLogo -NoProfile -NonInteractive -STA -Command \"[Console]::InputEncoding=[Text.Encoding]::UTF8; & ([scriptblock]::Create([Console]::In.ReadToEnd())) -Client $env:MCL_LAN_CLIENT\"") {
+                WorkingDirectory=Environment.SystemDirectory,UseShellExecute=false,
+                RedirectStandardInput=true,CreateNoWindow=true
+            };
+            ps.EnvironmentVariables["MCL_LAN_CLIENT"]=path;
+            using(var script=Assembly.GetExecutingAssembly().GetManifestResourceStream("LanReceive.ps1"))
+            using(var p=Process.Start(ps)) {
+                using(var input=p.StandardInput) {
+                    using(var reader=new StreamReader(script,Encoding.UTF8,true)) {
+                        var bytes=Encoding.UTF8.GetBytes(reader.ReadToEnd());
+                        input.BaseStream.Write(bytes,0,bytes.Length);
+                    }
+                }
+                p.WaitForExit();
+                return p.ExitCode;
+            }
+        } catch(Exception e) { MessageBox.Show(e.Message,Title); return 1; }
+    }
+}
 
 internal static class TestPack {
     const string Title = "MiConnectLite 多设备测试版";
@@ -31,7 +83,23 @@ internal static class TestPack {
     static string Hash(Stream stream) {
         using (var h=SHA256.Create()) return Convert.ToBase64String(h.ComputeHash(stream));
     }
+    // Upgrade only exact files shipped by test.2. Never overwrite a customized
+    // file based on its name, or a shortcut pointing to another application.
+    static bool PreviousFile(string path) {
+        if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return false;
+        string digest;
+        using(var input=File.OpenRead(path))
+        using(var hash=SHA256.Create()) digest=BitConverter.ToString(hash.ComputeHash(input)).Replace("-","");
+        switch(Path.GetFileName(path)) {
+            case "MiConnectLite.exe": return digest=="5462910809B2A851186ED81558123593AC3BD3455C879D510CE19ABECD6917A4";
+            case "测试说明.txt": return digest=="84EEDF2EB9108F6C1E5B5C7903DAF7E98B7EDD038958FDE5BC707B102CEB39D6";
+            case "MiConnectLite.Explorer.msix": return digest=="F204C2D82F6F5DB577FFE950FC812A7F70C629D0C91A807CA23E7827579ADB70";
+            default: return false;
+        }
+    }
     static void Extract(string dest, bool includeExtension) {
+        var updates=new System.Collections.Generic.HashSet<string>();
+        var backup=Path.Combine(BackupRoot,"Update-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dest);
         if ((File.GetAttributes(dest) & FileAttributes.ReparsePoint)!=0) throw new IOException("请使用普通文件夹。");
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Payload.zip"))
@@ -42,11 +110,23 @@ internal static class TestPack {
                 string path=Path.Combine(dest,e.Name);
                 if(!File.Exists(path)) continue;
                 using(var old=File.OpenRead(path))
-                using(var src=e.Open()) if(Hash(old)!=Hash(src)) throw new IOException("发现同名的其他版本，已保留原文件。请先备份并移走冲突文件。\n"+e.Name);
+                using(var src=e.Open()) if(Hash(old)!=Hash(src)) {
+                    if(SamePath(dest,Folder) && PreviousFile(path)) { updates.Add(path); continue; }
+                    throw new IOException("发现同名的其他版本，已保留原文件。请先备份并移走冲突文件。\n"+e.Name);
+                }
             }
             foreach(var e in archive.Entries) {
                 if(!includeExtension && e.FullName=="MiConnectLite.Explorer.msix") continue;
                 string path=Path.Combine(dest,e.Name);
+                if(updates.Contains(path)) {
+                    Directory.CreateDirectory(backup);
+                    string staged=Path.Combine(backup,e.Name+".new");
+                    using(var src=e.Open())
+                    using(var file=new FileStream(staged,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(file);
+                    if(!PreviousFile(path)) throw new IOException("文件发生变化，已停止更新。");
+                    File.Replace(staged,path,Path.Combine(backup,e.Name));
+                    continue;
+                }
                 if(File.Exists(path)) continue;
                 using(var src=e.Open())
                 using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(file);
@@ -75,6 +155,11 @@ internal static class TestPack {
         using(var resource=Assembly.GetExecutingAssembly().GetManifestResourceStream("DesktopLauncher.exe")) {
             if(File.Exists(path)) {
                 using(var old=File.OpenRead(path)) if(Hash(old)==Hash(resource)) return;
+                if(SamePath(desktop,Desktop) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0) {
+                    using(var input=File.OpenRead(path))
+                    using(var digest=SHA256.Create())
+                        if(BitConverter.ToString(digest.ComputeHash(input)).Replace("-","")=="4F576EC5074EAA32427AEF3671E52C60D99A5155CB8C42A1650597E64AD3806E") return;
+                }
                 throw new IOException("桌面已有其他 MiConnectLite.exe，已保留。请先将它移到其他位置再安装。");
             }
             string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -171,6 +256,7 @@ internal static class TestPack {
         return new Label {Text=text, Location=new Point(x,y), Size=new Size(w,h),Font=new Font("Microsoft YaHei UI",points),ForeColor=color};
     }
     [STAThread] static int Main(string[] args) {
+        if(LanSettings.IsAdminTask(args)) return LanSettings.Admin(args[1]);
         if(args.Length==1 && args[0]=="--verify-package") {
             try {
                 if(CanInstallExtension(19045) || CanInstallExtension(21999) ||
@@ -205,7 +291,7 @@ internal static class TestPack {
             f.SuspendLayout();
             f.AutoScaleMode=AutoScaleMode.None;
             f.Font=new Font("Microsoft YaHei UI",10);
-            f.ClientSize=new Size(530,365);
+            f.ClientSize=new Size(530,442);
             f.Text=Title;
             f.Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             f.StartPosition=FormStartPosition.CenterScreen;
@@ -223,12 +309,22 @@ internal static class TestPack {
                 modern.Visible=false;
                 f.Controls.Add(Text("选中文件或文件夹，右键即可选择手机。",28,186,470,34,10,gray));
             }
-            var run=new Button {Text="安装并运行",FlatStyle=FlatStyle.Flat,BackColor=blue,ForeColor=Color.White,Location=new Point(366,299),Size=new Size(136,40)};
-            var remove=new LinkLabel {Text="移除经典右键菜单",LinkColor=blue,Location=new Point(28,309),AutoSize=true};
-            var status=Text("请先从托盘退出旧版。识别到旧版桌面文件夹时会将其完整备份到本地应用目录。",28,235,474,55,9.5f,gray);
+            var network=new CheckBox {Text="配置局域网文件接收（需管理员确认）",Checked=true,Location=new Point(28,220),Size=new Size(475,32)};
+            var repair=new LinkLabel {Text="修复或撤销接收设置",LinkColor=blue,Location=new Point(28,337),AutoSize=true};
+            var run=new Button {Text="安装并运行",FlatStyle=FlatStyle.Flat,BackColor=blue,ForeColor=Color.White,Location=new Point(366,369),Size=new Size(136,40)};
+            var remove=new LinkLabel {Text="移除经典右键菜单",LinkColor=blue,Location=new Point(28,380),AutoSize=true};
+            var status=Text("请先从托盘退出旧版。识别到旧版桌面文件夹时会将其完整备份到本地应用目录。",28,287,474,45,9.5f,gray);
             f.Controls.AddRange(new Control[]{Text("MiConnectLite  多设备版",26,22,472,42,18,dark),
                 Text((modernAvailable ? "Windows 11" : "Windows 10")+" x64    /    非官方测试包",29,70,480,28,10,blue),
-                Text("桌面只放 MiConnectLite.exe，程序文件安装到当前用户目录。",28,112,478,32,10,gray),classic,modern,status,remove,run});
+                Text("桌面只放 MiConnectLite.exe，程序文件安装到当前用户目录。",28,112,478,32,10,gray),classic,modern,network,
+                Text("仅在可信网络上允许接收。取消授权仍可运行主程序。",28,254,478,28,9.5f,gray),
+                status,repair,remove,run});
+            repair.LinkClicked+=delegate {
+                if(!File.Exists(Exe)) {status.Text="本机尚未安装，请先点击「安装并运行」。";return;}
+                status.Text="正在打开接收配置…";status.Refresh();
+                int result=LanSettings.Configure(Exe);
+                status.Text=result==0 ? "接收配置窗口已关闭。" : "未完成接收配置，可以再次点击修复。";
+            };
             remove.LinkClicked+=delegate{
                 try {Classic(false);classic.Checked=false;status.Text=modernAvailable ? "已移除经典右键菜单。共享扩展可在 Windows 已安装的应用中卸载。" : "已移除右键菜单。";}
                 catch(Exception e){MessageBox.Show(f,e.Message,Title);}
@@ -241,6 +337,10 @@ internal static class TestPack {
                     if(modernAvailable && modern.Checked) {
                         status.Text="正在安装共享扩展…";status.Refresh();
                         try{Modern();}catch(Exception e){MessageBox.Show(f,e.Message,Title);}
+                    }
+                    if(network.Checked) {
+                        status.Text="请选择手机所在的可信网络…";status.Refresh();
+                        LanSettings.Configure(Exe);
                     }
                     LaunchClient();
                     f.Close();

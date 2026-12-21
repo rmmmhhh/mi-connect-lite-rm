@@ -2,7 +2,7 @@
 //!
 //! The shell drives the pure-Rust Lyra protocol stack in-process: the receiver
 //! runs on a worker thread, the QR login runs on another, and every control is
-//! rendered by GPUI with no WebView, no XAML and no child process. A Win32
+//! rendered by GPUI. Firewall settings use a separate elevated dialog. A Win32
 //! tray icon keeps the shell resident; closing the panel hides it.
 
 // Release builds run windowed (no console window pops up next to the panel);
@@ -15,6 +15,7 @@ mod ble;
 mod camera;
 mod drop_shelf;
 mod explorer;
+mod firewall;
 mod input;
 mod logger;
 mod login;
@@ -152,6 +153,16 @@ static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
     std::sync::OnceLock::new();
 
 fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--configure-lan")])
+    {
+        if crate::firewall::configure().is_err() {
+            crate::firewall::warn();
+            std::process::exit(1);
+        }
+        return;
+    }
     // Documentation screenshots: park the panel off-screen, stage it, capture,
     // quit. Skips the single-instance check (the resident instance may be
     // running), the tray and the receiver, and never activates the window.

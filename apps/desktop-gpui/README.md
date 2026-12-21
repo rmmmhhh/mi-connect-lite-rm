@@ -96,13 +96,13 @@ C:\mcl-target\release\MiConnectLite.exe --screenshot pic
 
 ## 首次联网放行与运行数据
 
-以管理员身份运行一次：
+安装版和便携版均可在「设置 → 接收目录 → 配置接收防火墙」中配置或撤销。本地开发构建可以在管理员 PowerShell 中从仓库根目录运行以下命令。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
+.\tools\windows\setup-firewall.ps1 -Client 'C:\mcl-target\release\MiConnectLite.exe'
 ```
 
-脚本放行 mDNS UDP 5353、接收服务的动态 UDP/TCP 端口，并将活动网络配置为专用网络（可能与现有组网策略冲突时请手动配置防火墙）。
+选择手机所在的可信局域网后，工具只为所选程序添加对应网卡、专用或公用网络类别及 IPv4 网段的 TCP 和 UDP 入站规则。它会停用匹配的 Windows 弹窗阻止规则，撤销时恢复。不会切换网络类别或为其他程序打开端口。
 
 - 界面设置：`%APPDATA%\MiConnectLite\settings.json`
 - 账号凭据与设备身份：`%APPDATA%\mcl\account.json`、`%APPDATA%\mcl\identity.json`
