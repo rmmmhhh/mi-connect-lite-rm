@@ -1,9 +1,10 @@
-# 构建 Windows 多设备测试包
+# 构建 Windows 多设备版安装包
 
 在 Windows 11 x64 上安装 Rust stable、Visual Studio C++ x64 生成工具、Windows SDK、CMake 和 NASM。确保可使用 .NET Framework 的 csc.exe。在仓库根目录用 PowerShell 运行以下命令。
 
 ```powershell
 ./apps/desktop-gpui/build.ps1 -Release -Test
+./tools/windows/test-package/build-hevc.ps1
 ./tools/windows/test-package/build.ps1
 ```
 
@@ -40,3 +41,4 @@ Windows 10 22H2 虚拟机投屏验证中，手机已返回配置，但未显示�
 安装时的接收配置允许跳过。若已安装，打开新安装器并点「修复或撤销接收设置」。同一程序和网络类别再次配置时将替换本工具在该类别的旧规则。撤销会移除该程序由本工具创建的规则并恢复之前停用的系统弹窗阻止规则。请在主程序移走前操作。防火墙规则按网卡、网络类别和网段匹配，不绑定 Wi-Fi 名称。
 
 运行 `tools/windows/test-firewall.ps1` 可在普通权限下测试网段计算。防火墙集成测试使用隔离的 Windows 快照，分别检查两次配置后仅余一对规则、还原系统阻止规则、保留手动阻止规则，以及第二条规则创建失败时回退。
+打包前在装有 CMake 和 Visual Studio C++ 的环境运行 build-hevc.ps1，将 libde265.dll 和 libde265-COPYING.txt 放在主程序旁。

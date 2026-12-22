@@ -3213,11 +3213,12 @@ dependencies = [
 
 [[package]]
 name = "mcl-desktop-gpui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "libloading",
  "mc-ble",
  "mc-clipboard",
  "mc-core",

@@ -5,7 +5,7 @@ param(
     [string] $Output,
     [string] $Runtime,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$')]
-    [string] $Version = '0.2.1-test.3'
+    [string] $Version = '0.2.2'
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../../..").Path
@@ -32,9 +32,11 @@ $fwResource = "/resource:$PSScriptRoot\..\setup-firewall.ps1,LanReceive.ps1"
 $payload = [ordered]@{
     'MiConnectLite.exe' = $Client
     'vcruntime140.dll' = $Runtime
+    'libde265.dll' = Join-Path (Split-Path $Client) 'libde265.dll'
+    'libde265-COPYING.txt' = Join-Path (Split-Path $Client) 'libde265-COPYING.txt'
     'MiConnectLite.Explorer.msix' = "$work/Explorer/MiConnectLite.Explorer.msix"
     'LICENSE.txt' = "$repo/LICENSE"
-    '测试说明.txt' = "$PSScriptRoot/测试说明.txt"
+    '使用说明.txt' = "$PSScriptRoot/测试说明.txt"
 }
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $archive = Join-Path $work 'Payload.zip'
@@ -62,7 +64,8 @@ foreach ($item in $payload.GetEnumerator()) {
 # Portable bundle has no Appx dependency. Include the per-user classic menu helper.
 $portable = Join-Path $Output "MiConnectLite-$Version-windows-x86_64.zip"
 $files = @("$work/VerifyPayload/MiConnectLite.exe", "$work/VerifyPayload/vcruntime140.dll",
-           "$work/VerifyPayload/LICENSE.txt", "$work/VerifyPayload/测试说明.txt",
+           "$work/VerifyPayload/libde265.dll", "$work/VerifyPayload/libde265-COPYING.txt",
+           "$work/VerifyPayload/LICENSE.txt", "$work/VerifyPayload/使用说明.txt",
            "$PSScriptRoot/../setup-explorer.ps1")
 Compress-Archive -LiteralPath $files -DestinationPath $portable -Force
 $check = Join-Path $work 'VerifyPortable'

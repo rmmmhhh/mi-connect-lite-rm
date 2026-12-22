@@ -7,7 +7,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("MiConnectLite")]
 [assembly: AssemblyProduct("MiConnectLite Desktop Launcher")]
-[assembly: AssemblyVersion("0.2.1.2")]
+[assembly: AssemblyVersion("0.2.2.0")]
 
 internal static class Launcher {
     // Keep Explorer arguments intact, including spaces and trailing backslashes.

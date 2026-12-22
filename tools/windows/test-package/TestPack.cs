@@ -12,9 +12,9 @@ using System.Security.Principal;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("MiConnectLite 多设备测试包")]
+[assembly: AssemblyTitle("MiConnectLite 多设备版安装包")]
 [assembly: AssemblyProduct("MiConnectLite")]
-[assembly: AssemblyVersion("0.2.1.3")]
+[assembly: AssemblyVersion("0.2.2.0")]
 
 internal static class LanSettings {
     const string Title = "MiConnectLite · 局域网接收";
@@ -67,7 +67,7 @@ internal static class LanSettings {
 }
 
 internal static class TestPack {
-    const string Title = "MiConnectLite 多设备测试版";
+    const string Title = "MiConnectLite 多设备版";
     const string Verb = @"Software\Classes\AllFilesystemObjects\shell\MiConnectLite.SendToPhone";
     const string FolderName = "MiConnectLite 多设备版";
     static readonly string Desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -91,9 +91,9 @@ internal static class TestPack {
         using(var input=File.OpenRead(path))
         using(var hash=SHA256.Create()) digest=BitConverter.ToString(hash.ComputeHash(input)).Replace("-","");
         switch(Path.GetFileName(path)) {
-            case "MiConnectLite.exe": return digest=="5462910809B2A851186ED81558123593AC3BD3455C879D510CE19ABECD6917A4";
-            case "测试说明.txt": return digest=="84EEDF2EB9108F6C1E5B5C7903DAF7E98B7EDD038958FDE5BC707B102CEB39D6";
-            case "MiConnectLite.Explorer.msix": return digest=="F204C2D82F6F5DB577FFE950FC812A7F70C629D0C91A807CA23E7827579ADB70";
+            case "MiConnectLite.exe": return digest=="3DC463D72CCE35BDF94759032D6E19330D1EA8DB6D949D744E4205CC1DD49805" || digest=="420F2B99FB90E12482A45588F3395CDB4F5B8EB211A036B3A70258257870BF78" || digest=="BE696698DFA308416B8C0551B4CDCAE975F4057AED28CF7513607CFAE8571895" || digest=="F46280B994351D40D3468061AA43D27132F4677F5001D73E138D160DF2A404E8" || digest=="A90AC91D9C600BFF7B52D60F18F98BF5A542FACA3E01CAD2B41B582E211D4797" || digest=="5462910809B2A851186ED81558123593AC3BD3455C879D510CE19ABECD6917A4";
+            case "测试说明.txt": return digest=="27E79709E341CF25D647D6314622094A5D84EE778BA7DCB19666B07C94390E18" || digest=="49832EABBE98A9AC86C91AE564E62EE889DAA1A52D5DB9111386717B4D92808D" || digest=="D58B8C1537FEB8FFBE411659D0E8A9C851FD01176794007B25E8F07933647173" || digest=="84EEDF2EB9108F6C1E5B5C7903DAF7E98B7EDD038958FDE5BC707B102CEB39D6";
+            case "MiConnectLite.Explorer.msix": return digest=="06F9EF8A0E92EF3AD0EDC992CF5524633BFEF21DA4D4422A1D23F1D1AECC0822" || digest=="1E777EE51B1C3FC5E0B981FBD4458BA2EACB418598371885C65E0669E0809378" || digest=="89A4C93BFC72D445D9B128005F92031D7A954D7874F4D7650189AAA382388ECD" || digest=="F204C2D82F6F5DB577FFE950FC812A7F70C629D0C91A807CA23E7827579ADB70";
             default: return false;
         }
     }
@@ -158,7 +158,13 @@ internal static class TestPack {
                 if(SamePath(desktop,Desktop) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0) {
                     using(var input=File.OpenRead(path))
                     using(var digest=SHA256.Create())
-                        if(BitConverter.ToString(digest.ComputeHash(input)).Replace("-","")=="4F576EC5074EAA32427AEF3671E52C60D99A5155CB8C42A1650597E64AD3806E") return;
+                    {
+                        string known=BitConverter.ToString(digest.ComputeHash(input)).Replace("-","");
+                        if(known=="4F576EC5074EAA32427AEF3671E52C60D99A5155CB8C42A1650597E64AD3806E" ||
+                           known=="7D73F9EE97284BCD05CE2CC4AFA351B93500C86CD108D4FF776A5DF5346BF9BE" ||
+                           known=="88E4FC39C13A94106B5D9B72C2AD41ECC2AF995CC1954ABF501CD652C66E7EE0" ||
+                           known=="FC83A48305B46F1CD89694BF924B52D8F565CD638A66D5D0E1C012F16F0B1225") return;
+                    }
                 }
                 throw new IOException("桌面已有其他 MiConnectLite.exe，已保留。请先将它移到其他位置再安装。");
             }
@@ -315,7 +321,7 @@ internal static class TestPack {
             var remove=new LinkLabel {Text="移除经典右键菜单",LinkColor=blue,Location=new Point(28,380),AutoSize=true};
             var status=Text("请先从托盘退出旧版。识别到旧版桌面文件夹时会将其完整备份到本地应用目录。",28,287,474,45,9.5f,gray);
             f.Controls.AddRange(new Control[]{Text("MiConnectLite  多设备版",26,22,472,42,18,dark),
-                Text((modernAvailable ? "Windows 11" : "Windows 10")+" x64    /    非官方测试包",29,70,480,28,10,blue),
+                Text((modernAvailable ? "Windows 11" : "Windows 10")+" x64    /    0.2.2 正式版 · 非官方",29,70,480,28,10,blue),
                 Text("桌面只放 MiConnectLite.exe，程序文件安装到当前用户目录。",28,112,478,32,10,gray),classic,modern,network,
                 Text("仅在可信网络上允许接收。取消授权仍可运行主程序。",28,254,478,28,9.5f,gray),
                 status,repair,remove,run});

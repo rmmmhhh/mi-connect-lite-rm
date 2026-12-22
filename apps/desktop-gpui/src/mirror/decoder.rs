@@ -332,6 +332,10 @@ impl Drop for Decoder {
     }
 }
 
+#[path = "software_hevc.rs"]
+mod software_hevc;
+use software_hevc::Software;
+
 /// Microsoft Store URI for the OEM HEVC Video Extensions package.
 pub const HEVC_EXTENSION_STORE_URL: &str = "ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq";
 
@@ -349,12 +353,13 @@ pub fn open_hevc_extension_store() {
 /// never collides with the UI thread's STA apartment.
 #[must_use]
 pub fn is_hevc_decoder_available() -> bool {
-    std::thread::Builder::new()
-        .name("mcl-hevc-probe".to_owned())
-        .spawn(|| unsafe { probe_hevc_mft_available() })
-        .ok()
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or(false)
+    Software::available()
+        || std::thread::Builder::new()
+            .name("mcl-hevc-probe".to_owned())
+            .spawn(|| unsafe { probe_hevc_mft_available() })
+            .ok()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or(false)
 }
 
 /// Returns `true` when an error/stop message indicates a missing HEVC decoder.
@@ -441,6 +446,8 @@ fn run(context: RunContext) {
         }
         let mut transform = FrameTransform::default();
         let mut decoder: Option<(VideoCodec, MfVideoDecoder)> = None;
+        let mut software: Option<Software> = None;
+        let mut software_errors = 0;
         let mut color_info: Option<ColorInfo> = None;
         let mut seq = 0_u64;
         let mut feed_index = 0_u64;
@@ -466,24 +473,32 @@ fn run(context: RunContext) {
             if failure.is_some() {
                 continue;
             }
-            let need_new = decoder.as_ref().is_none_or(|(codec, _)| *codec != au.codec);
+            let need_new = !(software.is_some() && au.codec == VideoCodec::Hevc)
+                && decoder.as_ref().is_none_or(|(codec, _)| *codec != au.codec);
             if need_new {
                 decoder = None;
+                software = None;
+                software_errors = 0;
                 color_info = None;
                 match MfVideoDecoder::new(au.codec, width, height, overlay_hwnd.is_some()) {
                     Ok(created) => {
                         decoder = Some((au.codec, created));
                     }
-                    Err(error) => {
-                        failure = Some(match au.codec {
-                            VideoCodec::Hevc => format!(
-                                "手机发送的是 HEVC 视频，但本机未安装 Windows HEVC 视频扩展（OEM），请点击下方按钮前往 Microsoft Store 安装：{}",
+                    Err(error) if au.codec == VideoCodec::Hevc => match Software::new() {
+                        Ok(sw) => {
+                            eprintln!("HEVC: using bundled software decoder");
+                            software = Some(sw);
+                        }
+                        Err(sw) => {
+                            failure = Some(format!(
+                                "无法创建 HEVC 解码器，系统解码失败 {}，软件解码失败 {sw}",
                                 describe(&error)
-                            ),
-                            VideoCodec::H264 => {
-                                format!("无法创建 H.264 解码器：{}", describe(&error))
-                            }
-                        });
+                            ));
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        failure = Some(format!("无法创建 H.264 解码器：{}", describe(&error)));
                         break;
                     }
                 }
@@ -495,20 +510,27 @@ fn run(context: RunContext) {
                 color_info = ColorInfo::from_annex_b(&au.annex_b);
             }
             let color = color_info.unwrap_or_default();
-            let Some((_, active)) = decoder.as_mut() else {
-                continue;
-            };
             let mut pictures = Vec::new();
             let decode_started = Instant::now();
-            let decoded = active.decode(&au, &mut pictures);
-            super::diag::record_decode(decode_started.elapsed());
-            if let Err(error) = decoded {
-                // A corrupt unit is not fatal: the next keyframe recovers.
-                if error.code() != MF_E_INVALIDREQUEST {
-                    eprintln!("<- mirror decode error: {}", describe(&error));
+            if let Some(sw) = software.as_mut() {
+                if let Err(error) = sw.decode(&au.annex_b, &mut pictures) {
+                    software_errors += 1;
+                    if software_errors >= 8 {
+                        failure = Some(format!("软件视频解码失败，{error}"));
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                software_errors = 0;
+            } else if let Some((_, active)) = decoder.as_mut() {
+                if let Err(error) = active.decode(&au, &mut pictures) {
+                    if error.code() != MF_E_INVALIDREQUEST {
+                        eprintln!("<- mirror decode error: {}", describe(&error));
+                    }
+                    continue;
+                }
             }
+            super::diag::record_decode(decode_started.elapsed());
             // Access units must all be decoded (P-frames depend on them), but
             // converting every stale picture makes the queue grow faster than
             // real time at full3072×2048 resolution. If newer input is already
@@ -539,6 +561,9 @@ fn run(context: RunContext) {
                         });
                     }
                     DecodedPicture::Gpu(picture) => {
+                        let Some((_, active)) = decoder.as_mut() else {
+                            continue;
+                        };
                         let started = Instant::now();
                         let hwnd = overlay_hwnd
                             .as_ref()

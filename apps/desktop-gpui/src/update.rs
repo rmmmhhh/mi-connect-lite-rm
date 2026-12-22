@@ -4,9 +4,9 @@ use std::time::Duration;
 
 /// Public release feed. GitHub returns 404 while the repository is private.
 const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/CakeAL/mi-connect-lite/releases/latest";
+    "https://api.github.com/repos/rmmmhhh/mi-connect-lite/releases/latest";
 /// Fallback page when a release payload has no usable HTML URL.
-const RELEASES_URL: &str = "https://github.com/CakeAL/mi-connect-lite/releases";
+const RELEASES_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite/releases";
 
 /// The fields of a GitHub release the shell needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +58,7 @@ fn parse_release(body: &str) -> Result<ReleaseInfo, String> {
     let html_url = json
         .get("html_url")
         .and_then(serde_json::Value::as_str)
-        .filter(|url| url.starts_with("https://github.com/"))
+        .filter(|url| **url == format!("{RELEASES_URL}/tag/{tag}"))
         .unwrap_or(RELEASES_URL)
         .to_owned();
     Ok(ReleaseInfo { tag, html_url })
@@ -98,20 +98,23 @@ mod tests {
     #[test]
     fn parses_release_json_and_rejects_unsafe_links() {
         let release = parse_release(
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0"}"#,
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v0.3.0"}"#,
         )
         .expect("release");
         assert_eq!(
             release,
             ReleaseInfo {
                 tag: "v0.3.0".to_owned(),
-                html_url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0"
+                html_url: "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v0.3.0"
                     .to_owned(),
             }
         );
         let fallback = parse_release(r#"{"tag_name":"v0.3.0","html_url":"javascript:alert(1)"}"#)
             .expect("release with fallback url");
-        assert!(fallback.html_url.starts_with("https://github.com/"));
+        assert_eq!(fallback.html_url, super::RELEASES_URL);
+        let other = parse_release(r#"{"tag_name":"0.2.2","html_url":"https://github.com/CakeAL/mi-connect-lite/releases/tag/0.2.2"}"#).unwrap();
+        assert_eq!(other.html_url, super::RELEASES_URL);
+        assert!(is_newer("0.2.2", "0.2.1"));
         assert!(parse_release(r#"{"html_url":"https://github.com/x"}"#).is_err());
     }
 }

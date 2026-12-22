@@ -16,18 +16,16 @@ use windows::Win32::UI::Shell::{
     NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GA_PARENT,
-    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
-    IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW,
-    PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
+    AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON, IsWindowVisible, LR_LOADFROMFILE, LoadImageW,
+    MENU_ITEM_FLAGS, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
+    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -46,10 +44,6 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 const PANEL_TITLE: &str = "MiConnectLite";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-/// Internal watcher hook used to exercise the shelf in diagnostics.
-const WM_SHELF_SHOW: u32 = WM_APP + 2;
-/// Ends a shelf preview the same way releasing a drag does.
-const WM_SHELF_HIDE: u32 = WM_APP + 3;
 /// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
 const WM_POWERBROADCAST: u32 = 0x0218;
 /// System resumed from sleep/hibernation following user activity.
@@ -58,18 +52,16 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// Menu command: show the panel.
 const CMD_SHOW: usize = 1;
-/// Menu command: open the floating quick-send drop shelf.
-const CMD_SHELF: usize = 3;
 /// Menu command: quit the app.
 const CMD_QUIT: usize = 2;
 
 /// Window title of the compact drag-and-drop send shelf.
 pub const SHELF_TITLE: &str = "MiConnectLite 快传";
 
-/// Whether the global file-drag hook may pop the floating quick-send shelf.
+/// Whether the Explorer drag detector may pop the floating quick-send shelf.
 static DROP_SHELF_ENABLED: AtomicBool = AtomicBool::new(true);
 /// A file drag is in progress: the poll loop should show the send shelf.
-static SHELF_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHELF_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The user released a drag that had shown the shelf.
 static SHELF_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -78,135 +70,58 @@ pub fn set_drop_shelf_enabled(enabled: bool) {
     DROP_SHELF_ENABLED.store(enabled, Ordering::SeqCst);
 }
 
-/// State of the left-button gesture followed by the global mouse hook.
-#[derive(Default)]
-struct DragTracker {
-    /// The gesture began on a window that can start a file drag.
-    armed: bool,
-    /// The drag passed the threshold and already requested the shelf.
-    triggered: bool,
-    start_x: i32,
-    start_y: i32,
+// Explorer transfers mouse capture to OLE only once a drag begins.
+// During marquee selection capture stays with SysListView32 / DirectUIHWND.
+// Sample on the existing 60 ms panel tick, including when the pointer stops.
+fn shell_drag(active: &str, capture: &str, focus: &str) -> bool {
+    capture == "CLIPBRDWNDCLASS"
+        && matches!(
+            active,
+            "Progman" | "WorkerW" | "CabinetWClass" | "ExploreWClass"
+        )
+        && !matches!(focus, "Edit" | "RichEditD2DPT" | "RichEdit20W")
 }
 
-impl DragTracker {
-    fn button_down(&mut self, eligible: bool, x: i32, y: i32) {
-        self.armed = eligible;
-        self.triggered = false;
-        self.start_x = x;
-        self.start_y = y;
-    }
-
-    /// Returns true exactly once per gesture, when the pointer has moved far
-    /// enough to be a drag instead of a click.
-    fn mouse_move(&mut self, x: i32, y: i32) -> bool {
-        if !self.armed || self.triggered {
-            return false;
-        }
-        let dx = i64::from(x - self.start_x);
-        let dy = i64::from(y - self.start_y);
-        if dx * dx + dy * dy < 6 * 6 {
-            return false;
-        }
-        self.triggered = true;
-        true
-    }
-
-    /// Ends the gesture, returning whether it had shown the shelf.
-    fn button_up(&mut self) -> bool {
-        let released = self.armed && self.triggered;
-        self.armed = false;
-        self.triggered = false;
-        released
-    }
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-static DRAG_TRACKER: OnceLock<std::sync::Mutex<DragTracker>> = OnceLock::new();
-
-fn drag_tracker() -> &'static std::sync::Mutex<DragTracker> {
-    DRAG_TRACKER.get_or_init(|| std::sync::Mutex::new(DragTracker::default()))
-}
-
-/// Whether the window under a press belongs to Explorer or the desktop, the
-/// sources a Windows file drag normally starts from.
-///
-/// Windows has no global "drag started" notification (macOS has the drag
-/// pasteboard), so a low-level mouse hook watches gestures; this filter keeps
-/// ordinary text/scrollbar drags in other apps from popping the shelf.
-unsafe fn is_file_drag_source(hwnd: HWND) -> bool {
-    let mut current = hwnd;
-    for _ in 0..8 {
-        if current.0.is_null() {
-            break;
-        }
-        let mut class = [0_u16; 64];
-        let len = unsafe { GetClassNameW(current, &mut class) };
-        if len > 0 {
-            let class = String::from_utf16_lossy(&class[..len as usize]);
-            if matches!(
-                class.as_str(),
-                "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW" | "SHELLDLL_DefView"
-            ) {
-                return true;
-            }
-        }
-        let parent = unsafe { GetAncestor(current, GA_PARENT) };
-        if parent == current || parent.0.is_null() {
-            break;
-        }
-        current = parent;
+fn file_drag_active() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut info) }.is_err() || info.hwndCapture.0.is_null() {
+        return false;
     }
-    false
-}
-
-/// Global low-level mouse hook: detects the start and release of a left-button
-/// drag that began in Explorer or on the desktop. It never blocks input.
-unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && DROP_SHELF_ENABLED.load(Ordering::Relaxed) {
-        let message = wparam.0 as u32;
-        if matches!(message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
-            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            match message {
-                WM_LBUTTONDOWN => {
-                    let start = unsafe { WindowFromPoint(info.pt) };
-                    let eligible = !start.0.is_null() && unsafe { is_file_drag_source(start) };
-                    let mut tracker = drag_tracker()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    tracker.button_down(eligible, info.pt.x, info.pt.y);
-                }
-                WM_MOUSEMOVE => {
-                    let triggered = {
-                        let mut tracker = drag_tracker()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.mouse_move(info.pt.x, info.pt.y)
-                    };
-                    if triggered {
-                        SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-                    }
-                }
-                WM_LBUTTONUP => {
-                    let released = {
-                        let mut tracker = drag_tracker()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.button_up()
-                    };
-                    if released {
-                        SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
-                    }
-                }
-                _ => {}
-            }
-        }
+    let capture = class_name(info.hwndCapture);
+    if capture != "CLIPBRDWNDCLASS" {
+        return false;
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    if info.hwndActive.0.is_null() {
+        // A desktop drag can temporarily have no active top-level window.
+        return crate::explorer::window_process(info.hwndCapture).is_some_and(|(_, path)| {
+            path.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+        });
+    }
+    shell_drag(
+        &class_name(info.hwndActive),
+        &capture,
+        &class_name(info.hwndFocus),
+    )
 }
 
-/// Consumes the show request produced by a detected file drag.
 pub fn take_shelf_show_request() -> bool {
-    SHELF_SHOW_REQUESTED.swap(false, Ordering::SeqCst)
+    let active = DROP_SHELF_ENABLED.load(Ordering::Relaxed) && file_drag_active();
+    let previous = SHELF_DRAG_ACTIVE.swap(active, Ordering::SeqCst);
+    if previous && !active {
+        SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
+    }
+    active && !previous
 }
 
 /// Consumes the mouse-release request that ends a file drag.
@@ -289,6 +204,27 @@ pub fn show_shelf_window() {
         let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
         let outer_width = width + frame_w;
         let outer_height = height + frame_h;
+        // Clip the native frame around the client, including the top resize strip.
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
+        };
+        let mut origin = POINT::default();
+        if ClientToScreen(hwnd, &mut origin).as_bool() {
+            let left = origin.x - outer.left;
+            let top = origin.y - outer.top;
+            let diameter = (2.0 * crate::drop_shelf::CORNER_RADIUS * scale).round() as i32;
+            let region = CreateRoundRectRgn(
+                left,
+                top,
+                left + width + 1,
+                top + height + 1,
+                diameter,
+                diameter,
+            );
+            if !region.0.is_null() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
         // Anchor above the tray icon (the last tray click), bottom-right by
         // default. This is the same placement rule as the main panel.
         let margin = (8.0 * scale).round() as i32;
@@ -500,13 +436,6 @@ fn tray_thread(icon_path: PathBuf) {
         mc_clipboard::pasteboard::WindowsPasteboard::set_owner_window(hwnd.0 as isize);
         TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
-        // The tray thread owns a message loop, which a low-level mouse hook
-        // needs. The hook only records drag state and never swallows input.
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hinstance), 0).ok();
-        if mouse_hook.is_none() {
-            eprintln!("<- 全局拖拽监测不可用");
-        }
-
         let mut msg = Default::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -514,9 +443,6 @@ fn tray_thread(icon_path: PathBuf) {
         }
 
         mc_clipboard::pasteboard::WindowsPasteboard::set_owner_window(0);
-        if let Some(hook) = mouse_hook {
-            let _ = UnhookWindowsHookEx(hook);
-        }
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
@@ -532,14 +458,6 @@ unsafe extern "system" fn tray_wndproc(
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA {
         // SAFETY: called synchronously inside the tray window procedure.
         return LRESULT(unsafe { crate::explorer::receive(lparam) });
-    }
-    if msg == WM_SHELF_SHOW {
-        SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-        return LRESULT(0);
-    }
-    if msg == WM_SHELF_HIDE {
-        SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
-        return LRESULT(0);
     }
     if msg == WM_POWERBROADCAST && matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
     {
@@ -1157,7 +1075,6 @@ unsafe fn show_menu(tray_hwnd: HWND) {
             return;
         }
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHOW, w!("显示面板"));
-        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHELF, w!("打开快传小窗"));
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_QUIT, w!("退出"));
 
         let mut point = POINT::default();
@@ -1169,9 +1086,6 @@ unsafe fn show_menu(tray_hwnd: HWND) {
 
         match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
             CMD_SHOW => show_panel(),
-            CMD_SHELF => {
-                SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-            }
             CMD_QUIT => {
                 crate::QUITTING.store(true, Ordering::SeqCst);
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
@@ -1312,36 +1226,25 @@ fn to_wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::DragTracker;
-
+    use super::shell_drag;
     #[test]
-    fn drag_requires_threshold_and_fires_once() {
-        let mut tracker = DragTracker::default();
-        tracker.button_down(true, 100, 100);
-        assert!(
-            !tracker.mouse_move(103, 103),
-            "a tiny jitter is still a click"
-        );
-        assert!(tracker.mouse_move(106, 100));
-        assert!(
-            !tracker.mouse_move(140, 140),
-            "the shelf is shown only once"
-        );
-        assert!(
-            tracker.button_up(),
-            "the release ends a drag that showed the shelf"
-        );
+    fn desktop_file_not_marquee() {
+        assert!(!shell_drag("Progman", "SysListView32", "SysListView32"));
+        assert!(shell_drag("Progman", "CLIPBRDWNDCLASS", "SysListView32"));
     }
-
     #[test]
-    fn clicks_and_other_sources_never_trigger_the_shelf() {
-        let mut tracker = DragTracker::default();
-        tracker.button_down(true, 100, 100);
-        assert!(!tracker.mouse_move(102, 101));
-        assert!(!tracker.button_up());
-
-        tracker.button_down(false, 100, 100);
-        assert!(!tracker.mouse_move(200, 200));
-        assert!(!tracker.button_up());
+    fn explorer_file_not_marquee() {
+        assert!(!shell_drag("CabinetWClass", "DirectUIHWND", "DirectUIHWND"));
+        assert!(shell_drag(
+            "CabinetWClass",
+            "CLIPBRDWNDCLASS",
+            "DirectUIHWND"
+        ));
+    }
+    #[test]
+    fn text_and_other_apps_do_not_show_shelf() {
+        assert!(!shell_drag("CabinetWClass", "CLIPBRDWNDCLASS", "Edit"));
+        assert!(!shell_drag("Notepad", "CLIPBRDWNDCLASS", "Edit"));
+        assert!(!shell_drag("Progman", "", "SysListView32"));
     }
 }

@@ -22,6 +22,7 @@ pub const SHELF_H: f32 = 158.0;
 /// Inner content width: shelf width minus the 1px border and 14px padding.
 const CONTENT_W: f32 = SHELF_W - 30.0;
 /// Height left for the drop zone after the header, target line and gaps.
+pub const CORNER_RADIUS: f32 = 12.0;
 const DROP_H: f32 = 74.0;
 
 /// Lifecycle of the current drag/send on the shelf.
@@ -108,12 +109,7 @@ impl Render for DropShelfView {
         let target = if missing {
             "首选设备不在附近，请打开面板切换设备".to_owned()
         } else if let Some(peer) = peer {
-            let tag = if peer.same_account {
-                "同账号免确认"
-            } else {
-                "局域网直连"
-            };
-            format!("{} · {tag} · {}", peer.name, peer.ip)
+            peer.name
         } else if discovering {
             "正在查找附近的小米设备…".to_owned()
         } else if !running {
@@ -268,7 +264,8 @@ impl Render for DropShelfView {
             .flex_col()
             .gap(px(6.))
             .p(px(14.))
-            .rounded(px(14.))
+            .rounded(px(CORNER_RADIUS))
+            .overflow_hidden()
             .bg(argb(p.bg))
             .border_1()
             .border_color(argb(p.card_stroke))
@@ -284,7 +281,8 @@ impl Render for DropShelfView {
                         p.text_secondary
                     }),
                 )
-                .text_ellipsis(),
+                .w(px(CONTENT_W))
+                .truncate(),
             )
             .child(drop_area)
     }

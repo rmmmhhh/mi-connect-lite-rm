@@ -31,7 +31,7 @@ mod recipient;
 use notification_apps::AppEditor;
 
 /// GitHub repository shown in the About card.
-const REPO_URL: &str = "https://github.com/CakeAL/mi-connect-lite";
+const REPO_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite";
 
 /// How often the view folds worker and tray events.
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -3163,7 +3163,7 @@ impl RootView {
                     copy_text: None,
                     direction: ClipboardDirection::Outgoing,
                     summary: "同步至手机（mesh #7）".to_owned(),
-                    detail: "https://github.com/CakeAL/mi-connect-lite".to_owned(),
+                    detail: "https://github.com/rmmmhhh/mi-connect-lite".to_owned(),
                 },
                 ClipboardLog {
                     copy_text: None,
@@ -5391,7 +5391,7 @@ impl RootView {
                 {
                     let (update_text, update_colour) = match &self.update_state {
                         UpdateState::Idle => {
-                            ("自动检查 GitHub 最新 Release".to_owned(), p.text_secondary)
+                            ("自动检查 rmmmhhh 发布的最新正式版".to_owned(), p.text_secondary)
                         }
                         UpdateState::Checking => ("正在检查更新…".to_owned(), p.text_secondary),
                         UpdateState::UpToDate(tag) => {
@@ -5421,7 +5421,7 @@ impl RootView {
                                     .child(heading("MiConnectLite"))
                                     .child(caption(
                                         &format!(
-                                            "版本 {} · 非官方的跨平台互操作客户端",
+                                            "版本 {} · Windows 多设备版（非官方）",
                                             env!("CARGO_PKG_VERSION")
                                         ),
                                         p.text_secondary,
@@ -5430,7 +5430,7 @@ impl RootView {
                             .child(ui::hyperlink_button(
                                 SharedString::from("about-repo"),
                                 None,
-                                "GitHub",
+                                "项目主页",
                                 true,
                                 p,
                                 open_repo,
@@ -5471,6 +5471,30 @@ impl RootView {
                             open_release,
                         ));
                     }
+                    actions = actions
+                        .child(ui::hyperlink_button(
+                            SharedString::from("about-changelog"),
+                            None,
+                            "更新说明",
+                            true,
+                            p,
+                            cx.listener(|_, _, _, _| {
+                                Self::open_external(concat!(
+                                    "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/",
+                                    env!("CARGO_PKG_VERSION")
+                                ));
+                            }),
+                        ))
+                        .child(ui::hyperlink_button(
+                            SharedString::from("about-upstream"),
+                            None,
+                            "原作者 · CakeAL",
+                            true,
+                            p,
+                            cx.listener(|_, _, _, _| {
+                                Self::open_external("https://github.com/CakeAL/mi-connect-lite");
+                            }),
+                        ));
                     about.push(actions.into_any_element());
                     about.push(caption(&update_text, update_colour));
                     ui::card("card-about", p, about)
@@ -8244,13 +8268,17 @@ mod headless {
         panel.with(|view, _| {
             view.update_state = UpdateState::Available {
                 version: "v9.9.9".to_owned(),
-                url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
+                url: "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
             };
         });
         panel.open_tab(Tab::Settings);
         panel.scroll(page_selector(Tab::Settings), -100.0);
         let page = panel.bounds(page_selector(Tab::Settings));
         let card = panel.bounds("card-about");
+        for id in ["about-repo", "about-upstream", "about-changelog"] {
+            let bounds = panel.bounds(id);
+            assert!(bounds.origin.x >= card.origin.x && bounds.origin.x + bounds.size.width <= card.origin.x + card.size.width);
+        }
         let check = panel.bounds("check-updates");
         let link = panel.bounds("open-update");
         assert!(top(check) >= top(card) && bottom(check) <= bottom(card));

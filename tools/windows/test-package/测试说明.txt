@@ -1,9 +1,11 @@
-﻿MiConnectLite 0.2.1 多设备测试版 3　Windows 10 22H2 / Windows 11 x64（Windows 10 待实机验证）
-基于 CakeAL/mi-connect-lite v0.2.1 修改。非小米官方发布，测试包与主程序未签名。
-https://github.com/CakeAL/mi-connect-lite
+MiConnectLite 0.2.2 Windows 多设备正式版 · Windows 10 22H2 / Windows 11 x64
+项目 https://github.com/rmmmhhh/mi-connect-lite
+原作者项目 https://github.com/CakeAL/mi-connect-lite
+本版基于上游 v0.2.1 修改。非小米官方产品，安装包与主程序未签名。
 
-本次修复
-修复了手机向电脑互传文件时因 Windows 防火墙拦截导致发送一直等待、电脑收不到文件的问题。请按下方「局域网文件接收」说明授权。
+更新说明
+新增 HEVC 软件解码，改进快传拖动识别和圆角，仅显示目标设备名。关于页可查看本项目更新说明和原作者项目。
+https://github.com/rmmmhhh/mi-connect-lite/releases/tag/0.2.2
 
 已知问题
 Windows 10 22H2 模拟器（QEMU 虚拟机）中，手机允许投屏后仍可能没有画面。实体 Windows 10 电脑尚未验证。
@@ -28,7 +30,11 @@ Windows 11 的共享和应用扩展为可选的本地未签名 MSIX。若系统�
 不装菜单也可以从主程序的「互传」页选择文件。
 
 移除
-请先在设置中关闭登录时自动启动，再从托盘退出。在测试包中点击「移除经典右键菜单」。若装过共享扩展，在 Windows 设置的已安装应用中卸载「MiConnectLite 资源管理器扩展」。安装版删除桌面的 MiConnectLite.exe 和 %LOCALAPPDATA%\Programs\MiConnectLite 程序目录。若旧版装过「发送到」快捷方式，在资源管理器地址栏输入 shell:sendto，删除「小米手机（MiConnectLite）」快捷方式。便携版移除菜单后删除解压目录。请保留自己的配置、接收文件和需要的备份。
+请先在设置中关闭登录时自动启动，再从托盘退出。在安装包中点击「移除经典右键菜单」。若装过共享扩展，在 Windows 设置的已安装应用中卸载「MiConnectLite 资源管理器扩展」。安装版删除桌面的 MiConnectLite.exe 和 %LOCALAPPDATA%\Programs\MiConnectLite 程序目录。若旧版装过「发送到」快捷方式，在资源管理器地址栏输入 shell:sendto，删除「小米手机（MiConnectLite）」快捷方式。便携版移除菜单后删除解压目录。请保留自己的配置、接收文件和需要的备份。
 
 反馈
 请说明 Windows 版本、手机型号、系统版本、操作步骤和结果。截图前遮挡个人信息，请勿发送账号凭据、验证码或私钥。
+
+HEVC 视频
+请完整安装或解压。投屏和手机相机优先使用系统解码器，系统无法创建 HEVC 解码器时使用同目录的 libde265.dll。软件解码会增加 CPU 占用。
+libde265 1.1.3 使用 LGPLv3 许可，详见 libde265-COPYING.txt。源代码见 https://github.com/strukturag/libde265/tree/v1.1.3 。
