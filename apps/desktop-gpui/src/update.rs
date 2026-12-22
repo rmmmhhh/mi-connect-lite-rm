@@ -4,9 +4,9 @@ use std::time::Duration;
 
 /// Public release feed. GitHub returns 404 while the repository is private.
 const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/rmmmhhh/mi-connect-lite/releases/latest";
+    "https://api.github.com/repos/rmmmhhh/mi-connect-lite-rm/releases/latest";
 /// Fallback page when a release payload has no usable HTML URL.
-const RELEASES_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite/releases";
+const RELEASES_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite-rm/releases";
 
 /// The fields of a GitHub release the shell needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,14 +98,14 @@ mod tests {
     #[test]
     fn parses_release_json_and_rejects_unsafe_links() {
         let release = parse_release(
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v0.3.0"}"#,
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/v0.3.0"}"#,
         )
         .expect("release");
         assert_eq!(
             release,
             ReleaseInfo {
                 tag: "v0.3.0".to_owned(),
-                html_url: "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v0.3.0"
+                html_url: "https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/v0.3.0"
                     .to_owned(),
             }
         );

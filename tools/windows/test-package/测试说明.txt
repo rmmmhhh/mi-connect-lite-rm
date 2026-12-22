@@ -1,11 +1,11 @@
-MiConnectLite 0.2.2 Windows 多设备正式版 · Windows 10 22H2 / Windows 11 x64
-项目 https://github.com/rmmmhhh/mi-connect-lite
+MiConnectLite-rm 0.2.2 Windows 多设备正式版 · Windows 10 22H2 / Windows 11 x64
+项目 https://github.com/rmmmhhh/mi-connect-lite-rm
 原作者项目 https://github.com/CakeAL/mi-connect-lite
 本版基于上游 v0.2.1 修改。非小米官方产品，安装包与主程序未签名。
 
 更新说明
 新增 HEVC 软件解码，改进快传拖动识别和圆角，仅显示目标设备名。关于页可查看本项目更新说明和原作者项目。
-https://github.com/rmmmhhh/mi-connect-lite/releases/tag/0.2.2
+https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.2
 
 已知问题
 Windows 10 22H2 模拟器（QEMU 虚拟机）中，手机允许投屏后仍可能没有画面。实体 Windows 10 电脑尚未验证。

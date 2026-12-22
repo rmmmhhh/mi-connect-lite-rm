@@ -1,8 +1,8 @@
-# MiConnectLite · Windows 多设备版
+# MiConnectLite-rm · Windows 多设备版
 
 在 Windows 上与小米手机或平板互传文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite/releases/tag/0.2.2)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.2)
 
 **0.2.2 新增 HEVC 软件解码，改进拖拽快传，设置页可查看更新说明。** 请在可信局域网内[配置文件接收](#配置文件接收)。
 

@@ -31,7 +31,7 @@ mod recipient;
 use notification_apps::AppEditor;
 
 /// GitHub repository shown in the About card.
-const REPO_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite";
+const REPO_URL: &str = "https://github.com/rmmmhhh/mi-connect-lite-rm";
 
 /// How often the view folds worker and tray events.
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -3163,7 +3163,7 @@ impl RootView {
                     copy_text: None,
                     direction: ClipboardDirection::Outgoing,
                     summary: "同步至手机（mesh #7）".to_owned(),
-                    detail: "https://github.com/rmmmhhh/mi-connect-lite".to_owned(),
+                    detail: "https://github.com/rmmmhhh/mi-connect-lite-rm".to_owned(),
                 },
                 ClipboardLog {
                     copy_text: None,
@@ -5418,7 +5418,7 @@ impl RootView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(heading("MiConnectLite"))
+                                    .child(heading("MiConnectLite-rm"))
                                     .child(caption(
                                         &format!(
                                             "版本 {} · Windows 多设备版（非官方）",
@@ -5480,7 +5480,7 @@ impl RootView {
                             p,
                             cx.listener(|_, _, _, _| {
                                 Self::open_external(concat!(
-                                    "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/",
+                                    "https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/",
                                     env!("CARGO_PKG_VERSION")
                                 ));
                             }),
@@ -8268,7 +8268,7 @@ mod headless {
         panel.with(|view, _| {
             view.update_state = UpdateState::Available {
                 version: "v9.9.9".to_owned(),
-                url: "https://github.com/rmmmhhh/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
+                url: "https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/v9.9.9".to_owned(),
             };
         });
         panel.open_tab(Tab::Settings);
