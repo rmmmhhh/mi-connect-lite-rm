@@ -1937,23 +1937,26 @@ impl ChannelSocket {
                         path,
                         bytes,
                         sha256,
+                        reused,
                     } => {
-                        println!(
-                            "<= saved {} ({bytes} bytes, sha256 {})",
-                            path.display(),
-                            hex_digest(&sha256)
-                        );
                         let end = StreamRcvEnd {
                             stream_id,
                             result: 1,
                         };
                         self.send_express_frame(peer, now, &end.encode())?;
-                        self.received_files.push(ReceivedFile {
-                            stream_id,
-                            path,
-                            bytes,
-                            sha256,
-                        });
+                        if !reused {
+                            println!(
+                                "<= saved {} ({bytes} bytes, sha256 {})",
+                                path.display(),
+                                hex_digest(&sha256)
+                            );
+                            self.received_files.push(ReceivedFile {
+                                stream_id,
+                                path,
+                                bytes,
+                                sha256,
+                            });
+                        }
                     }
                     StreamEvent::Failed { stream_id, error } => {
                         eprintln!("<- express stream {stream_id} failed: {error}");

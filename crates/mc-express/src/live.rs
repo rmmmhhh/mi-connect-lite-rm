@@ -70,12 +70,14 @@ pub enum StreamEvent {
     Completed {
         /// Express stream identifier from `StreamSnd`.
         stream_id: i32,
-        /// Final published file path inside the inbox directory.
+        /// Published or reused file path inside the inbox directory.
         path: PathBuf,
         /// Total file size in bytes.
         bytes: u64,
         /// SHA-256 digest of the published file.
         sha256: [u8; 32],
+        /// Whether an identical local file was reused.
+        reused: bool,
     },
     /// Stream could not be completed.
     Failed {
@@ -223,12 +225,13 @@ impl ServerState {
             && let Some(finished) = self.streams.remove(&stream_id)
         {
             match publish_stream(finished) {
-                Ok((path, bytes, sha256)) => {
+                Ok((path, bytes, sha256, reused)) => {
                     let _ = self.events_tx.send(StreamEvent::Completed {
                         stream_id,
                         path,
                         bytes,
                         sha256,
+                        reused,
                     });
                 }
                 Err(error) => {
@@ -697,7 +700,7 @@ fn create_temp_file(inbox_dir: &Path, stream_id: i32) -> io::Result<(PathBuf, Fi
     }
 }
 
-fn publish_stream(mut active: ActiveStream) -> Result<(PathBuf, u64, [u8; 32]), io::Error> {
+fn publish_stream(mut active: ActiveStream) -> io::Result<(PathBuf, u64, [u8; 32], bool)> {
     let total_bytes = active.ranges.contiguous();
     active.file.flush()?;
     active.file.sync_data()?;
@@ -705,12 +708,18 @@ fn publish_stream(mut active: ActiveStream) -> Result<(PathBuf, u64, [u8; 32]), 
     let sha256 = sha256_of_reader(&mut active.file)?;
     drop(active.file);
 
-    let result = publish_no_clobber(&active.temp_path, &active.inbox_dir, &active.filename);
+    let result = publish_no_clobber(
+        &active.temp_path,
+        &active.inbox_dir,
+        &active.filename,
+        total_bytes,
+        sha256,
+    );
     if result.is_err() {
         let _ = fs::remove_file(&active.temp_path);
     }
-    let destination = result?;
-    Ok((destination, total_bytes, sha256))
+    let (destination, reused) = result?;
+    Ok((destination, total_bytes, sha256, reused))
 }
 
 fn sha256_of_reader(reader: &mut impl Read) -> io::Result<[u8; 32]> {
@@ -747,7 +756,13 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-fn publish_no_clobber(temp_path: &Path, inbox_dir: &Path, filename: &str) -> io::Result<PathBuf> {
+fn publish_no_clobber(
+    temp_path: &Path,
+    inbox_dir: &Path,
+    filename: &str,
+    bytes: u64,
+    sha256: [u8; 32],
+) -> io::Result<(PathBuf, bool)> {
     let (stem, ext) = split_name(filename);
     for attempt in 0_u32..10_000 {
         let candidate_name = if attempt == 0 {
@@ -761,9 +776,22 @@ fn publish_no_clobber(temp_path: &Path, inbox_dir: &Path, filename: &str) -> io:
         match fs::hard_link(temp_path, &candidate) {
             Ok(()) => {
                 let _ = fs::remove_file(temp_path);
-                return Ok(candidate);
+                return Ok((candidate, false));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // A retry may match the original name or an earlier numbered copy.
+                // Compare only readable regular files and never overwrite a collision.
+                let matches = fs::symlink_metadata(&candidate)
+                    .ok()
+                    .filter(|meta| meta.is_file() && meta.len() == bytes)
+                    .and_then(|_| File::open(&candidate).ok())
+                    .and_then(|mut file| sha256_of_reader(&mut file).ok())
+                    .is_some_and(|digest| digest == sha256);
+                if matches {
+                    fs::remove_file(temp_path)?;
+                    return Ok((candidate, true));
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -834,7 +862,9 @@ mod tests {
                 path,
                 bytes,
                 sha256,
+                reused,
             } => {
+                assert_eq!(reused, false);
                 assert_eq!(stream_id, 1);
                 assert_eq!(path, dir.join("report.bin"));
                 assert_eq!(bytes, payload.len() as u64);
@@ -844,7 +874,7 @@ mod tests {
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
         }
 
-        // Second transfer with identical filename must not overwrite the first.
+        // Resending identical contents reuses the original path.
         server.start_receive(2, "../dir/report.bin").unwrap();
         let sent2 = client
             .send_stream(2, &mut payload.as_slice(), 32 * 1024)
@@ -858,14 +888,36 @@ mod tests {
                 path,
                 bytes,
                 sha256,
+                reused,
             } => {
+                assert_eq!(reused, true);
                 assert_eq!(stream_id, 2);
-                assert_eq!(path, dir.join("report (1).bin"));
+                assert_eq!(path, dir.join("report.bin"));
                 assert_eq!(bytes, payload.len() as u64);
                 assert_eq!(sha256, expected_sha);
             }
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
         }
+
+        assert!(!dir.join("report (1).bin").exists());
+
+        // Equal-sized files with the same name but different contents must coexist.
+        let mut changed = payload.clone();
+        changed[0] ^= 1;
+        for id in [4, 5] {
+            server.start_receive(id, "report.bin").unwrap();
+            client
+                .send_stream(id, &mut changed.as_slice(), 32 * 1024)
+                .unwrap();
+            let event = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                event,
+                StreamEvent::Completed { path, .. } if path == dir.join("report (1).bin")
+            ));
+        }
+        assert_eq!(fs::read(dir.join("report.bin")).unwrap(), payload);
+        assert_eq!(fs::read(dir.join("report (1).bin")).unwrap(), changed);
+        assert!(!dir.join("report (2).bin").exists());
 
         // Empty (0-byte) file transfer
         server.start_receive(3, "empty.txt").unwrap();
