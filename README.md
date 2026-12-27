@@ -2,11 +2,11 @@
 
 在 Windows 上与小米手机或平板互传文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.2/MiConnectLite-0.2.2-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.2)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.3/MiConnectLite-0.2.3-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.3/MiConnectLite-0.2.3-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.3)
 
-**0.2.2 新增 HEVC 软件解码，改进拖拽快传，设置页可查看更新说明。** 请在可信局域网内[配置文件接收](#配置文件接收)。
+**0.2.3 修复互传接收时重复保存文件和重复弹出 Windows 通知的问题。** 请在可信局域网内[配置文件接收](#配置文件接收)。
 
-适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.2 正式版，安装包和主程序均未签名。
+适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.3 正式版，安装包和主程序均未签名。
 
 > [!WARNING]
 > **Windows 10 模拟器下投屏有问题。** 在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑收到了 1080 × 2340 的投屏配置，但没有显示手机画面。实体 Windows 10 电脑上的投屏效果尚未验证。
