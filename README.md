@@ -2,11 +2,11 @@
 
 在 Windows 上与小米手机或平板互传文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.3/MiConnectLite-0.2.3-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.3/MiConnectLite-0.2.3-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.3)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.4)
 
-**0.2.3 修复互传接收时重复保存文件和重复弹出 Windows 通知的问题。** 请在可信局域网内[配置文件接收](#配置文件接收)。
+**0.2.4 基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改。** 新增通知中心、文件接收审批和多设备快传卡片，更新投屏工具栏与重连逻辑。手机通知已移至「通知 → 通知设置」顶部。[查看完整更新说明](CHANGELOG-Windows-0.2.4.md)
 
-适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.3 正式版，安装包和主程序均未签名。
+适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.4 正式版，安装包和主程序均未签名。
 
 > [!WARNING]
 > **Windows 10 模拟器下投屏有问题。** 在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑收到了 1080 × 2340 的投屏配置，但没有显示手机画面。实体 Windows 10 电脑上的投屏效果尚未验证。
@@ -14,7 +14,7 @@
 ## 第一次使用
 
 1. **安装并打开。** 先从系统托盘退出旧版。下载 EXE，保留「添加经典右键菜单」，点击「安装并运行」。以后双击桌面的 `MiConnectLite.exe` 就能启动，点击任务栏右下角的橙色图标打开面板。
-2. **连接手机。** 电脑和手机接入同一局域网，手机亮屏并开启「小米互传」。在电脑的「互传」页点「刷新」，找到手机名称。
+2. **连接手机。** 默认仅同账号设备可发现电脑。跨账号或未登录互传时，请在可信网络打开「设置 → 设备与隐私 → 允许所有人发现」。 电脑和手机接入同一局域网，手机亮屏并开启「小米互传」。在电脑的「互传」页点「刷新」，找到手机名称。
 3. **连接多台设备。** 在「账号」页扫码登录手机使用的小米账号。回到「互传」页，确认目标设备旁显示「同账号」，再按需开启通知同步。
 
 安装版只在桌面放一个 EXE 启动器。主程序和运行库位于 `%LOCALAPPDATA%\Programs\MiConnectLite`。换电脑时请分享上面的**安装包**。便携版需完整解压 ZIP，再运行其中的 `MiConnectLite.exe`。
@@ -36,7 +36,8 @@
 | 在手机和平板之间切换 | 在「互传」页点「下一台」或「切换设备」。常用设备可点「设为首选」。首选设备离线时快传会暂停，手动切换即可。 |
 | 从手机发到电脑 | 在手机分享面板选择「小米互传」，点电脑名称。电脑端可在「互传」页查看传输记录、打开接收目录。 |
 | 跨设备复制文字 | 在「剪贴板」页管理同步开关，默认开启。目前支持同账号设备间的短文本同步，单次最多 3072 字节。图片和长文本支持尚不完整。 |
-| 只收指定应用的通知 | 打开「设置 → 手机通知 → 设备与应用」，先选手机，再勾选应用并保存。每台手机可以用不同名单，首次同步需在手机端允许。 |
+| 批准手机发来的文件 | 在「通知 → 通知设置」开启「接收文件需电脑端批准」，在弹窗或「历史通知」中接受或拒绝。 |
+| 只收指定应用的通知 | 打开「通知 → 通知设置 → 手机通知 → 设备与应用」，先选手机，再勾选应用并保存。每台手机可以用不同名单，首次同步需在手机端允许。 |
 | 查看手机画面 | 在设备旁点「投屏」，根据手机提示确认。如果显示「正在等待投屏画面」，说明电脑已收到投屏配置，还没有收到视频帧。 |
 
 无法识别为手机或平板的设备（例如 EMM）会显示电脑图标。发送前请核对设备名称。
@@ -63,9 +64,11 @@ Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩
 
 ### 手机通知
 
+在「通知」里切换[历史通知](pic/windows-notifications.png)和「通知设置」。点「设备与应用」展开手机列表，点设备旁的「选应用」即可编辑名单。
+
 | 选择要接收通知的设备 | 为每台设备勾选应用 |
 | :---: | :---: |
-| [<img src="pic/windows-settings.png" width="390" alt="手机通知设置中只勾选手机，保留平板未选中">](pic/windows-settings.png) | [<img src="pic/windows-notification-apps.png" width="390" alt="应用列表中已勾选短信、微信、飞书和美团外卖">](pic/windows-notification-apps.png) |
+| [<img src="pic/windows-notification-settings.png" width="390" alt="手机通知设置中只勾选手机，保留平板未选中">](pic/windows-notification-settings.png) | [<img src="pic/windows-notification-apps.png" width="390" alt="应用列表中已勾选短信、微信、飞书和美团外卖">](pic/windows-notification-apps.png) |
 
 ### 账号与设备连接状态
 
@@ -75,7 +78,7 @@ Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩
 
 [安装、升级与移除](tools/windows/test-package/测试说明.txt) · [本地构建](tools/windows/test-package/README.md) · [Windows 客户端文档](apps/desktop-gpui/README.md)
 
-本分支基于 [CakeAL/mi-connect-lite v0.2.1](https://github.com/CakeAL/mi-connect-lite/tree/v0.2.1) 修改，属于非官方项目，与小米公司无隶属、合作或授权关系。
+本分支基于 [CakeAL/mi-connect-lite v0.3.0](https://github.com/CakeAL/mi-connect-lite/tree/v0.3.0) 修改，属于非官方项目，与小米公司无隶属、合作或授权关系。
 
 ---
 

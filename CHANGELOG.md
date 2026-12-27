@@ -6,6 +6,14 @@ MiConnectLite 的版本变更记录。格式参考 [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-27
+
+### MiConnectLite-rm · Windows 多设备版
+
+- 基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改，整合通知中心、传输审批、多设备快传和投屏重连。
+- 手机通知统一移至「通知 → 通知设置」，按手机保存应用名单。默认发现范围调整为同账号设备。
+- 改进文件接收应答与重试，保留重复文件处理和 HEVC 软件解码。[完整说明与下载](CHANGELOG-Windows-0.2.4.md)
+
 ## [0.2.1-test.3] - 2026-12-22
 
 ### Windows 多设备测试版
