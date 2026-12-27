@@ -147,14 +147,14 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         lastClickPointInView = location
         lastMouseEvent = event
         mousePoint = point
-        onTouch?(.down, point.x, point.y)
+        onMouse?(.leftDown, point.x, point.y, 0)
     }
 
     override func mouseDragged(with event: NSEvent) {
         lastMouseEvent = event
         guard mousePoint != nil, let point = phonePoint(convert(event.locationInWindow, from: nil)) else { return }
         mousePoint = point
-        onTouch?(.move, point.x, point.y)
+        onMouse?(.move, point.x, point.y, 0)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -162,7 +162,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         guard let previous = mousePoint else { return }
         let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
         mousePoint = nil
-        onTouch?(.up, point.x, point.y)
+        onMouse?(.leftUp, point.x, point.y, 0)
     }
 
     // MARK: - NSDraggingDestination (Mac -> Phone drag-in)
@@ -878,7 +878,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
     private var picker: NSWindow?
     private var connectionPanel: NSPanel?
-    private let connectionLabel = NSTextField(labelWithString: "正在连接手机…")
+    private let connectionPromptModel = MirrorConnectionPromptModel()
     private var userSized = false
     private var requestedLandscape = false
     private var appliedInitialDisplayScale = false
@@ -1257,7 +1257,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             target: options.target, deviceName: options.deviceName,
             width: options.width, height: options.height, useAccount: options.useAccount,
             trustRsaPubPKCS1Hex: capability.publicKeyPKCS1Hex,
-            touchIdAvailable: capability.touchIdAvailable
+            touchIdAvailable: capability.touchIdAvailable,
+            syncClipboard: options.syncClipboard
         )))
     }
 
@@ -1473,6 +1474,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
             if locked || authenticating {
                 updateTrustStatusPill(message: message.isEmpty ? nil : message)
+                if applicationOnly && pendingAction != nil {
+                    showConnectionPanelIfNeeded()
+                }
             } else if !message.isEmpty {
                 updateTrustStatusPill(message: message)
                 if isStreaming {
@@ -1648,7 +1652,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         actionTitle: String? = nil,
         symbol: String? = nil
     ) {
-        if !hidden && !text.isEmpty { connectionLabel.stringValue = text }
         statusLabel.stringValue = text
         if let symbol {
             statusIconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
@@ -1661,7 +1664,50 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
         trustActionButton.isHidden = !showTrustAction
         trustActionButton.isEnabled = !trustAuthenticating
+        syncConnectionPromptModel(
+            detail: (!hidden && !text.isEmpty) ? text : connectionPromptModel.detail,
+            showTrustAction: showTrustAction,
+            actionTitle: actionTitle
+        )
+        if let connectionPanel {
+            connectionPanel.level = (trustLocked || trustAuthenticating) ? .floating : .normal
+            if showTrustAction {
+                NSApp.activate(ignoringOtherApps: true)
+                connectionPanel.makeKeyAndOrderFront(nil)
+            }
+        }
         statusPill.isHidden = hidden
+    }
+
+    private func syncConnectionPromptModel(
+        detail: String,
+        showTrustAction: Bool,
+        actionTitle: String?
+    ) {
+        let launchTarget = appTitle ?? pendingAction?.title ?? "独立应用"
+        if trustAuthenticating {
+            connectionPromptModel.kind = .authenticating
+            connectionPromptModel.title = "正在验证身份"
+            connectionPromptModel.badge = "正在验证"
+            connectionPromptModel.canTrustAction = false
+        } else if trustLocked {
+            connectionPromptModel.kind = .waitingUnlock
+            connectionPromptModel.title = "正在打开 \(launchTarget)"
+            connectionPromptModel.badge = "手机已锁屏"
+            connectionPromptModel.canTrustAction = showTrustAction
+        } else {
+            connectionPromptModel.kind = .connecting
+            connectionPromptModel.title = "正在打开 \(launchTarget)"
+            connectionPromptModel.badge = "连接中"
+            connectionPromptModel.canTrustAction = showTrustAction
+        }
+        connectionPromptModel.subtitle = peerLabel
+        connectionPromptModel.detail = detail
+        if let actionTitle {
+            connectionPromptModel.actionTitle = actionTitle
+        } else {
+            connectionPromptModel.actionTitle = trustBound ? "使用触控 ID 解锁" : "绑定触控 ID 解锁"
+        }
     }
 
     private func makeGlassContainer(with content: NSView, cornerRadius: CGFloat, tint: NSColor? = nil) -> NSView {
@@ -1879,24 +1925,46 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func showConnectionPanelIfNeeded() {
-        guard applicationOnly, pendingAction != nil, !isClosing, connectionPanel == nil else { return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 92),
-                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        guard applicationOnly, pendingAction != nil, !isClosing else { return }
+        syncConnectionPromptModel(
+            detail: connectionPromptModel.detail,
+            showTrustAction: trustLocked && !trustAuthenticating,
+            actionTitle: nil
+        )
+        if let existing = connectionPanel {
+            existing.level = (trustLocked || trustAuthenticating) ? .floating : .normal
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 432, height: 224),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
         panel.title = peerLabel
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.level = (trustLocked || trustAuthenticating) ? .floating : .normal
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        let spinner = NSProgressIndicator()
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.startAnimation(nil)
-        connectionLabel.maximumNumberOfLines = 2
-        connectionLabel.lineBreakMode = .byWordWrapping
-        let stack = NSStackView(views: [spinner, connectionLabel])
-        stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
-        panel.contentView = stack
+
+        let promptView = MirrorConnectionPromptView(
+            model: connectionPromptModel,
+            onTrustAction: { [weak self] in
+                self?.triggerTrustAction()
+            },
+            onCancel: { [weak self] in
+                self?.dismissConnectionPanel()
+                self?.close()
+            }
+        )
+        panel.contentView = NSHostingView(rootView: promptView)
         panel.center()
         connectionPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -2242,5 +2310,127 @@ private final class ActionButton: MirrorDockButton {
 
     @objc private func handleTap() {
         actionBlock()
+    }
+}
+
+@MainActor
+private final class MirrorConnectionPromptModel: ObservableObject {
+    enum Kind {
+        case connecting
+        case waitingUnlock
+        case authenticating
+    }
+
+    @Published var kind: Kind = .connecting
+    @Published var title: String = "正在连接手机"
+    @Published var badge: String = "连接中"
+    @Published var subtitle: String = ""
+    @Published var detail: String = "正在连接手机…"
+    @Published var canTrustAction: Bool = false
+    @Published var actionTitle: String = "使用触控 ID 解锁"
+}
+
+private struct MirrorConnectionPromptView: View {
+    @ObservedObject var model: MirrorConnectionPromptModel
+    let onTrustAction: () -> Void
+    let onCancel: () -> Void
+
+    private var accentColor: Color {
+        switch model.kind {
+        case .waitingUnlock: return .orange
+        case .authenticating, .connecting: return .accentColor
+        }
+    }
+
+    private var symbolName: String {
+        switch model.kind {
+        case .waitingUnlock: return "lock.fill"
+        case .authenticating: return "touchid"
+        case .connecting: return "iphone"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(accentColor)
+                .frame(height: 4)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(accentColor.opacity(0.14))
+                            .frame(width: 38, height: 38)
+                        if model.kind == .connecting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: symbolName)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(accentColor)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            Text(model.title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .lineLimit(1)
+                            Text(model.badge)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(accentColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(accentColor)
+                        }
+                        if !model.subtitle.isEmpty {
+                            Text(model.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Text(model.detail)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("取消", action: onCancel)
+                        .controlSize(.regular)
+
+                    if model.canTrustAction {
+                        Button(action: onTrustAction) {
+                            Label(model.actionTitle, systemImage: "touchid")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .keyboardShortcut(.defaultAction)
+                    }
+                }
+            }
+            .padding(.top, 26)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
+        }
+        .frame(width: 432, height: 224)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

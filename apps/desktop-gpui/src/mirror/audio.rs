@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
-use mc_mirror::audio::{AudioAccessUnit, AudioCodec};
+use mc_mirror::audio::{AudioAccessUnit, AudioCodec, MAX_IN_FLIGHT_BUFFERS};
 use windows::Win32::Media::Audio::{
     CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, waveOutClose,
     waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
@@ -41,8 +41,6 @@ const ADTS_SAMPLE_RATES: [u32; 13] = [
     7_350,
 ];
 
-/// Maximum number of queued audio buffers kept in flight (~300ms latency cap).
-const MAX_IN_FLIGHT_BUFFERS: usize = 16;
 const WHDR_DONE_FLAG: u32 = 0x0000_0001;
 
 enum AudioCommand {
@@ -138,18 +136,6 @@ pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
     }
 }
 
-/// Converts interleaved IEEE f32 PCM bytes to interleaved S16LE PCM bytes.
-#[must_use]
-pub fn float32_to_s16le(floats: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(floats.len() / 2);
-    for chunk in floats.as_chunks::<4>().0 {
-        let sample = f32::from_le_bytes(*chunk);
-        let s16 = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        out.extend_from_slice(&s16.to_le_bytes());
-    }
-    out
-}
-
 fn run_audio_worker(rx: Receiver<AudioCommand>, volume_bits: Arc<AtomicU32>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -170,8 +156,8 @@ fn run_audio_worker(rx: Receiver<AudioCommand>, volume_bits: Arc<AtomicU32>) {
                         }
                         continue;
                     }
-                    let (mut pcm, sample_rate, channels) = match au.codec {
-                        AudioCodec::PcmS16Le => (au.data, au.sample_rate, au.channels),
+                    let (mut pcm, sample_rate, channels, already_scaled) = match au.codec {
+                        AudioCodec::PcmS16Le => (au.data, au.sample_rate, au.channels, false),
                         AudioCodec::AacLc => {
                             if !mf_ok {
                                 continue;
@@ -191,8 +177,8 @@ fn run_audio_worker(rx: Receiver<AudioCommand>, volume_bits: Arc<AtomicU32>) {
                             let Some((_, _, dec)) = aac_decoder.as_mut() else {
                                 continue;
                             };
-                            match dec.decode(&adts) {
-                                Ok((bytes, sr, ch)) => (bytes, sr, ch),
+                            match dec.decode(&adts, volume) {
+                                Ok(decoded) => decoded,
                                 Err(_) => continue,
                             }
                         }
@@ -200,7 +186,9 @@ fn run_audio_worker(rx: Receiver<AudioCommand>, volume_bits: Arc<AtomicU32>) {
                     if pcm.is_empty() || sample_rate == 0 || channels == 0 {
                         continue;
                     }
-                    scale_pcm_s16le(&mut pcm, volume);
+                    if !already_scaled {
+                        scale_pcm_s16le(&mut pcm, volume);
+                    }
                     let need_device = wave_out.as_ref().is_none_or(|dev| {
                         dev.sample_rate != sample_rate || dev.channels != channels
                     });
@@ -436,19 +424,17 @@ impl MfAacDecoder {
         fallback_ch: u8,
     ) -> Result<(bool, u32, u8)> {
         unsafe {
-            let mut float_candidate: Option<IMFMediaType> = None;
+            // Prefer 32-bit float output so host volume attenuation and soft limiting
+            // run before quantizing to S16LE, preventing AAC-LC inter-sample overshoot
+            // (> 1.0) from hard-clipping inside the MFT.
+            let mut pcm_candidate: Option<IMFMediaType> = None;
             let mut index = 0_u32;
             while let Ok(candidate) = transform.GetOutputAvailableType(0, index) {
                 index += 1;
                 let Ok(subtype) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
                     continue;
                 };
-                if subtype == MFAudioFormat_PCM
-                    && candidate
-                        .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
-                        .unwrap_or(16)
-                        == 16
-                {
+                if subtype == MFAudioFormat_Float {
                     transform.SetOutputType(0, &candidate, 0)?;
                     let sr = candidate
                         .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
@@ -456,13 +442,19 @@ impl MfAacDecoder {
                     let ch = candidate
                         .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
                         .unwrap_or(u32::from(fallback_ch)) as u8;
-                    return Ok((false, sr, ch));
+                    return Ok((true, sr, ch));
                 }
-                if subtype == MFAudioFormat_Float && float_candidate.is_none() {
-                    float_candidate = Some(candidate);
+                if subtype == MFAudioFormat_PCM
+                    && candidate
+                        .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+                        .unwrap_or(16)
+                        == 16
+                    && pcm_candidate.is_none()
+                {
+                    pcm_candidate = Some(candidate);
                 }
             }
-            if let Some(candidate) = float_candidate {
+            if let Some(candidate) = pcm_candidate {
                 transform.SetOutputType(0, &candidate, 0)?;
                 let sr = candidate
                     .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
@@ -470,13 +462,17 @@ impl MfAacDecoder {
                 let ch = candidate
                     .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
                     .unwrap_or(u32::from(fallback_ch)) as u8;
-                return Ok((true, sr, ch));
+                return Ok((false, sr, ch));
             }
             Err(windows::core::Error::from(HRESULT(-1)))
         }
     }
 
-    unsafe fn decode(&mut self, adts_frame: &[u8]) -> Result<(Vec<u8>, u32, u8)> {
+    unsafe fn decode(
+        &mut self,
+        adts_frame: &[u8],
+        volume: f32,
+    ) -> Result<(Vec<u8>, u32, u8, bool)> {
         unsafe {
             let sample = MFCreateSample()?;
             let buffer = MFCreateMemoryBuffer(adts_frame.len().max(1) as u32)?;
@@ -524,7 +520,11 @@ impl MfAacDecoder {
                                 if !src.is_null() && len > 0 {
                                     let raw = std::slice::from_raw_parts(src, len as usize);
                                     if self.output_is_float {
-                                        out.extend_from_slice(&float32_to_s16le(raw));
+                                        out.extend_from_slice(
+                                            &mc_mirror::audio::scale_and_limit_f32_to_s16le(
+                                                raw, volume,
+                                            ),
+                                        );
                                     } else {
                                         out.extend_from_slice(raw);
                                     }
@@ -547,7 +547,7 @@ impl MfAacDecoder {
                     Err(err) => return Err(err),
                 }
             }
-            Ok((out, self.sample_rate, self.channels))
+            Ok((out, self.sample_rate, self.channels, self.output_is_float))
         }
     }
 }
@@ -578,10 +578,14 @@ mod tests {
 
         let mut f = Vec::new();
         f.extend_from_slice(&0.5_f32.to_le_bytes());
-        f.extend_from_slice(&(-1.0_f32).to_le_bytes());
-        let s16 = float32_to_s16le(&f);
+        f.extend_from_slice(&(-1.25_f32).to_le_bytes());
+        let s16 = mc_mirror::audio::scale_and_limit_f32_to_s16le(&f, 1.0);
         assert_eq!(i16::from_le_bytes([s16[0], s16[1]]), 16384);
-        assert_eq!(i16::from_le_bytes([s16[2], s16[3]]), -32767);
+        let limited = i16::from_le_bytes([s16[2], s16[3]]);
+        assert!(
+            limited < -32_000 && limited > -32_767,
+            "unexpected {limited}"
+        );
     }
 
     #[test]

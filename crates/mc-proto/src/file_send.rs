@@ -27,8 +27,8 @@ pub struct FileSendProtocol {
     pub msg_type: u32,
     /// Serialized inner protobuf payload.
     pub data: Vec<u8>,
-    /// Optional flags (field 3).
-    pub flags: u32,
+    /// Outer envelope version (field 3).
+    pub version: u32,
 }
 
 impl FileSendProtocol {
@@ -42,8 +42,8 @@ impl FileSendProtocol {
         if !self.data.is_empty() {
             enc.bytes(2, &self.data);
         }
-        if self.flags != 0 {
-            enc.varint(3, u64::from(self.flags));
+        if self.version != 0 {
+            enc.varint(3, u64::from(self.version));
         }
         enc.into_vec()
     }
@@ -55,13 +55,13 @@ impl FileSendProtocol {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         let data = pb::bytes(&fields, 2).unwrap_or_default().to_vec();
-        let flags = pb::varint(&fields, 3)
+        let version = pb::varint(&fields, 3)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         Ok(Self {
             msg_type,
             data,
-            flags,
+            version,
         })
     }
 }
@@ -155,7 +155,7 @@ impl FileSendRequest {
         FileSendProtocol {
             msg_type: TYPE_SEND_REQUEST,
             data: enc.into_vec(),
-            flags: 0,
+            version: 1,
         }
         .encode()
     }
@@ -210,6 +210,18 @@ impl FileSendRequestResponse {
         }
     }
 
+    /// Accepts a request while binding the response to its task ID.
+    ///
+    /// The native receiver expects the request kind in field 1 and the task ID
+    /// in field 2 as well as a zero reject reason.
+    #[must_use]
+    pub fn accept_with_task(version: u32, task_id: impl Into<String>) -> Self {
+        Self {
+            task_id: task_id.into(),
+            ..Self::accept(version)
+        }
+    }
+
     /// Builds a rejection response.
     #[must_use]
     pub fn reject(version: u32, reason: u32) -> Self {
@@ -230,13 +242,15 @@ impl FileSendRequestResponse {
         if !self.task_id.is_empty() {
             enc.text(2, &self.task_id);
         }
-        if self.reject_reason != 0 {
-            enc.varint(3, u64::from(self.reject_reason));
-        }
+        // Native senders require the accept/reject field to be present even
+        // when its value is the protobuf default zero.
+        enc.varint(3, u64::from(self.reject_reason));
         FileSendProtocol {
             msg_type: TYPE_SEND_REQUEST_RESPONSE,
             data: enc.into_vec(),
-            flags: 0,
+            // Native receivers/senders omit the optional outer version on
+            // control replies. The inner request kind remains in field 1.
+            version: 0,
         }
         .encode()
     }
@@ -269,16 +283,16 @@ impl FileSendComplete {
     /// Encodes as `FileSendProtocol(type = 7)` (sender -> receiver).
     #[must_use]
     pub fn encode_complete(&self) -> Vec<u8> {
-        self.encode_with_type(TYPE_SEND_COMPLETE)
+        self.encode_with_type(TYPE_SEND_COMPLETE, u32::from(!self.task_id.is_empty()))
     }
 
     /// Encodes as `FileSendProtocol(type = 8)` (receiver -> sender).
     #[must_use]
     pub fn encode_response(&self) -> Vec<u8> {
-        self.encode_with_type(TYPE_SEND_COMPLETE_RESPONSE)
+        self.encode_with_type(TYPE_SEND_COMPLETE_RESPONSE, 0)
     }
 
-    fn encode_with_type(&self, msg_type: u32) -> Vec<u8> {
+    fn encode_with_type(&self, msg_type: u32, outer_version: u32) -> Vec<u8> {
         let mut enc = Encoder::new();
         if self.version != 0 {
             enc.varint(1, u64::from(self.version));
@@ -289,7 +303,7 @@ impl FileSendComplete {
         FileSendProtocol {
             msg_type,
             data: enc.into_vec(),
-            flags: 0,
+            version: outer_version,
         }
         .encode()
     }
@@ -315,13 +329,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accept_and_complete_responses_match_observed_six_byte_length() {
+    fn accept_and_complete_responses_encode_explicit_acceptance() {
         let accept = FileSendRequestResponse::accept(1).encode_envelope();
-        assert_eq!(accept, [0x08, 0x02, 0x12, 0x02, 0x08, 0x01]);
+        assert_eq!(accept, [0x08, 0x02, 0x12, 0x04, 0x08, 0x01, 0x18, 0x00]);
         let outer = FileSendProtocol::decode(&accept).unwrap();
         assert_eq!(outer.msg_type, TYPE_SEND_REQUEST_RESPONSE);
+        assert_eq!(outer.version, 0);
         let decoded = FileSendRequestResponse::decode(&outer.data).unwrap();
         assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.reject_reason, 0);
+
+        let bound =
+            FileSendRequestResponse::accept_with_task(1, "ADBF2369-3272-40EE-AC3F-5998E88ECD9A")
+                .encode_envelope();
+        let outer = FileSendProtocol::decode(&bound).unwrap();
+        let decoded = FileSendRequestResponse::decode(&outer.data).unwrap();
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.task_id, "ADBF2369-3272-40EE-AC3F-5998E88ECD9A");
         assert_eq!(decoded.reject_reason, 0);
 
         let complete_resp = FileSendComplete {
@@ -331,13 +355,24 @@ mod tests {
         .encode_response();
         assert_eq!(complete_resp, [0x08, 0x08, 0x12, 0x02, 0x08, 0x01]);
 
+        let correlated_resp = FileSendComplete {
+            version: 1,
+            task_id: "ADBF2369-3272-40EE-AC3F-5998E88ECD9A".to_owned(),
+        }
+        .encode_response();
+        let outer = FileSendProtocol::decode(&correlated_resp).unwrap();
+        assert_eq!(outer.msg_type, TYPE_SEND_COMPLETE_RESPONSE);
+        assert_eq!(
+            FileSendComplete::decode(&outer.data).unwrap().task_id,
+            "ADBF2369-3272-40EE-AC3F-5998E88ECD9A"
+        );
+
         let complete = FileSendComplete {
             version: 1,
             task_id: "ADBF2369-3272-40EE-AC3F-5998E88ECD9A".to_owned(),
         }
         .encode_complete();
-        // Matches observed 44-byte FileSendComplete in node_miexpress log!
-        assert_eq!(complete.len(), 44);
+        assert_eq!(complete.len(), 46);
     }
 
     #[test]

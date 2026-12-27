@@ -56,6 +56,15 @@ pub trait Pasteboard {
     /// Returns `true` when the current pasteboard carries a concealed,
     /// transient, or remote-origin marker and must not be synced outward.
     fn is_sensitive(&self) -> bool;
+
+    /// Returns a monotonic OS clipboard change counter when the platform
+    /// exposes one cheaply (e.g. Win32 `GetClipboardSequenceNumber`).
+    ///
+    /// When `Some(n)` is unchanged since the previous poll, [`crate::sync::ClipboardBridge`]
+    /// short-circuits without opening the clipboard, allocating text, or hashing.
+    fn sequence_number(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Live macOS pasteboard backed by `pbpaste`, `pbcopy`, and `osascript` (JXA).
@@ -124,12 +133,14 @@ impl Pasteboard for MacPasteboard {
 #[derive(Debug, Default)]
 pub struct MemoryPasteboard {
     state: Mutex<MemoryState>,
+    read_count: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug, Default)]
 struct MemoryState {
     text: Option<String>,
     sensitive: bool,
+    seq: u32,
 }
 
 impl MemoryPasteboard {
@@ -144,12 +155,21 @@ impl MemoryPasteboard {
         if let Ok(mut guard) = self.state.lock() {
             guard.text = text.map(str::to_owned);
             guard.sensitive = sensitive;
+            guard.seq = guard.seq.wrapping_add(1);
         }
+    }
+
+    /// Returns how many times `read_text` was called on this pasteboard.
+    #[must_use]
+    pub fn read_count(&self) -> usize {
+        self.read_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl Pasteboard for MemoryPasteboard {
     fn read_text(&self) -> io::Result<Option<String>> {
+        self.read_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let guard = self
             .state
             .lock()
@@ -164,11 +184,16 @@ impl Pasteboard for MemoryPasteboard {
             .map_err(|_| io::Error::other("memory pasteboard poisoned"))?;
         guard.text = Some(text.to_owned());
         guard.sensitive = false;
+        guard.seq = guard.seq.wrapping_add(1);
         Ok(())
     }
 
     fn is_sensitive(&self) -> bool {
         self.state.lock().is_ok_and(|guard| guard.sensitive)
+    }
+
+    fn sequence_number(&self) -> Option<u32> {
+        self.state.lock().ok().map(|guard| guard.seq)
     }
 }
 
@@ -407,6 +432,10 @@ impl Pasteboard for WindowsPasteboard {
             return true;
         };
         Self::sensitive_open()
+    }
+
+    fn sequence_number(&self) -> Option<u32> {
+        clipboard_win::seq_num().map(std::num::NonZeroU32::get)
     }
 }
 

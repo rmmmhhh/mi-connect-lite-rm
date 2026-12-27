@@ -525,10 +525,7 @@ pub fn fetch_service_token(
     cookies: &AccountCookies,
     user_agent: &str,
 ) -> Result<ServiceToken, PassportError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(user_agent)
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::http_agent_builder(user_agent).build().into();
 
     // Step one: ask for a redirect location plus the signing material.
     let step_one = agent
@@ -821,10 +818,7 @@ pub fn start_qr_login(
     sid: &str,
     user_agent: &str,
 ) -> Result<QrLoginSession, PassportError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(user_agent)
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::http_agent_builder(user_agent).build().into();
 
     let init_url = format!(
         "{}/pass/serviceLogin?sid={sid}&_json=true",
@@ -859,8 +853,7 @@ pub fn poll_qr_login(
     user_agent: &str,
 ) -> Result<QrLoginResult, PassportError> {
     let timeout = std::time::Duration::from_secs(session.timeout_secs.clamp(30, 300) + 15);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(user_agent)
+    let agent: ureq::Agent = crate::http_agent_builder(user_agent)
         .timeout_global(Some(timeout))
         .build()
         .into();
@@ -956,8 +949,7 @@ mod qr_probe_tests {
 
         // The QR payload is what the phone's account scanner consumes. A
         // browsable reply means it is a web page, not a scan target.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .user_agent(UA)
+        let agent: ureq::Agent = crate::http_agent_builder(UA)
             .timeout_global(Some(std::time::Duration::from_secs(15)))
             .build()
             .into();
@@ -977,8 +969,7 @@ mod qr_probe_tests {
 
         // The long-poll only resolves after the phone confirms, so a timeout
         // here is the expected result for an unconfirmed session.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .user_agent(UA)
+        let agent: ureq::Agent = crate::http_agent_builder(UA)
             .timeout_global(Some(std::time::Duration::from_secs(10)))
             .build()
             .into();

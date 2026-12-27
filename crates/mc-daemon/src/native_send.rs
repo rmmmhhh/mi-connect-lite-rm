@@ -60,7 +60,7 @@ const SERVICE_FILE_TRANSFER_PHONE: &str = "com.miui.mishare.connectivity:miLyraS
 pub(crate) const USER_INFO_PLATFORM_DESKTOP: u32 = 2;
 /// App identifier reported in `UserInfo.appId`.
 pub(crate) const USER_INFO_APP_ID: &str = "com.xiaomi.hyperConnect";
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub(crate) const LOCAL_CHANNEL_ID: u32 = 1;
 
 /// A camera/media handshake was abandoned because its owning window closed.
@@ -103,7 +103,7 @@ pub struct SendReport {
 }
 
 pub use mc_core::peers::DiscoveredPeer;
-use mc_core::peers::{remembered, sort_peers};
+use mc_core::peers::{PeerSource, remembered, sort_peers};
 
 /// Returns the shared peer cache path (`peers.json` in the per-user `mcl`
 /// configuration directory).
@@ -217,6 +217,9 @@ pub fn discover_peers(
                 format!("{:02X}{:02X}", hash[0], hash[1])
             },
         );
+        let device_type = peer
+            .advert()
+            .and_then(mc_proto::discovery::Advert::computer_device_type);
         let same_account = local_uid_hash_hex.is_some_and(|local| {
             !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
         });
@@ -227,7 +230,18 @@ pub fn discover_peers(
             port: endpoint.port(),
             uid_hash_hex,
             same_account,
+            device_type,
+            source: PeerSource::Discovery,
         });
+    }
+    for peer in browser.peers().iter().filter_map(|peer| {
+        let error = peer.advert_error()?;
+        Some((peer.did, error))
+    }) {
+        eprintln!(
+            "mcl: warning: malformed mDNS AppData from {}: {}",
+            peer.0, peer.1
+        );
     }
 
     if peers.is_empty()
@@ -333,6 +347,12 @@ pub fn probe_peer_hello(
     let same_account = local_uid_hash_hex.is_some_and(|local| {
         !local.eq_ignore_ascii_case("0000") && uid_hash_hex.eq_ignore_ascii_case(local)
     });
+    let device_type = u8::try_from(peer_hello.device.device_type)
+        .ok()
+        .filter(|&value| value != 0);
+    // A `Hello` reply proves this endpoint for this DID. Batch probes still
+    // report ordinary discovery; a caller that probed a manually entered
+    // address marks the peer with `PeerSource::mark_manual`.
     Ok(DiscoveredPeer {
         did,
         name: peer_name,
@@ -340,6 +360,8 @@ pub fn probe_peer_hello(
         port: peer.port(),
         uid_hash_hex,
         same_account,
+        device_type,
+        source: PeerSource::Discovery,
     })
 }
 
@@ -475,8 +497,17 @@ pub fn expand_send_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Sends one or more files to a Lyra peer over the independent native stack.
-#[allow(clippy::too_many_lines)]
 pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::error::Error>> {
+    send_files_with_progress(options, |_, _, _, _| {})
+}
+
+/// Sends one or more files while reporting `(filename, transferred_bytes, total_bytes, bytes_per_sec)`
+/// periodically during streaming.
+#[allow(clippy::too_many_lines)]
+pub fn send_files_with_progress(
+    options: &SendOptions,
+    mut on_progress: impl FnMut(&str, u64, u64, u64),
+) -> Result<SendReport, Box<dyn std::error::Error>> {
     if options.files.is_empty() {
         return Err("at least one file path is required".into());
     }
@@ -555,7 +586,13 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
                 .eq_ignore_ascii_case(&b.uid_hash_hex)
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
-    let trust_level = if uid_feature.is_some() {
+    let is_pc_identity = options.identity_bundle.as_ref().is_some_and(|b| {
+        matches!(
+            b.device_type,
+            4 | 21 // TYPE_PC / TYPE_OTHER_PC use TRUST_MISHARE (48) on HyperOS
+        )
+    });
+    let trust_level = if uid_feature.is_some() && !is_pc_identity {
         announce::TRUST_LEVEL_SAME_ACCOUNT
     } else {
         announce::TRUST_LEVEL_EVERY_ONE
@@ -734,24 +771,19 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
     );
 
     // 10. Stream each file: StreamSend -> StreamRcvBegin -> TCP streamlets -> StreamRcvEnd
+    let control_timeout = options.timeout.max(Duration::from_secs(60));
     let mut total_bytes = 0_u64;
     for (index, (path, info)) in file_specs.iter().enumerate() {
         let stream_id = i32::try_from(index + 1)?;
-        let stream_send = StreamSend {
-            reserved: 0,
-            stream_id,
-            content_length: i64::try_from(info.size).unwrap_or(-1),
-            filename: info.name.clone(),
-            mime_type: String::new(),
-            extra: info.id.clone(),
-        };
+        let stream_send = file_stream_send(stream_id, info);
         channel.send_express(&stream_send.encode())?;
         println!(
             "-> sent stream offer {:?} ({} bytes, stream {stream_id})",
             info.name, info.size
         );
 
-        let begin = channel.wait_express(&mut primary, deadline, |frame| {
+        let begin_deadline = Instant::now() + control_timeout;
+        let begin = channel.wait_express(&mut primary, begin_deadline, |frame| {
             if frame.selector == SELECTOR_STREAM_RCV_BEGIN {
                 let b = StreamRcvBegin::decode(frame).ok()?;
                 (b.stream_id == stream_id).then_some(b)
@@ -765,10 +797,32 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         );
 
         let mut file = File::open(path)?;
-        let sent = data_client.send_stream(stream_id, &mut file, DEFAULT_CHUNK_SIZE)?;
+        let expected_size = info.size;
+        let file_label = info.name.as_str();
+        // Keep primary KCP keepalive ACKs/Pongs flowing while streaming large
+        // files over TCP: both HyperOS and `receive_probe` send periodic KCP
+        // keepalive pings on the primary UDP link and reset the Express TCP
+        // sockets if pings go unacknowledged for ~25-30 s.
+        let _ = primary.socket.set_nonblocking(true);
+        let send_result = data_client.send_stream_with_progress(
+            stream_id,
+            &mut file,
+            DEFAULT_CHUNK_SIZE,
+            |transferred, rate| {
+                let _ = primary.pump_keepalive_nonblocking();
+                let _ = channel.flush_kcp();
+                on_progress(file_label, transferred, expected_size, rate);
+            },
+        );
+        let _ = primary.pump_keepalive_nonblocking();
+        let _ = primary.socket.set_nonblocking(false);
+        let _ = primary.socket.set_read_timeout(Some(POLL_INTERVAL));
+        let sent = send_result?;
+        on_progress(file_label, sent, expected_size.max(sent), 0);
         total_bytes += sent;
 
-        let end = channel.wait_express(&mut primary, deadline, |frame| {
+        let end_deadline = Instant::now() + control_timeout;
+        let end = channel.wait_express(&mut primary, end_deadline, |frame| {
             if frame.selector == SELECTOR_STREAM_RCV_END {
                 let e = StreamRcvEnd::decode(frame).ok()?;
                 (e.stream_id == stream_id).then_some(e)
@@ -793,7 +847,8 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         task_id: task_id.clone(),
     };
     channel.send_byte_stream(next_sn, &complete.encode_complete())?;
-    let _ack = channel.wait_file_protocol(&mut primary, deadline, |proto| {
+    let complete_deadline = Instant::now() + control_timeout;
+    let _ack = channel.wait_file_protocol(&mut primary, complete_deadline, |proto| {
         if proto.msg_type == TYPE_SEND_COMPLETE_RESPONSE {
             FileSendComplete::decode(&proto.data).ok()
         } else {
@@ -811,6 +866,19 @@ pub fn send_files(options: &SendOptions) -> Result<SendReport, Box<dyn std::erro
         files_sent: file_specs.len(),
         total_bytes,
     })
+}
+
+fn file_stream_send(stream_id: i32, info: &FileInfo) -> StreamSend {
+    StreamSend {
+        reserved: 0,
+        stream_id,
+        content_length: i64::try_from(info.size).unwrap_or(-1),
+        filename: info.name.clone(),
+        // Keep stream metadata consistent with FileSendRequest. Leaving this
+        // empty forced receivers to infer document routing from the extension.
+        mime_type: info.mime_type.clone(),
+        extra: info.id.clone(),
+    }
 }
 
 /// Configuration for a native bidirectional clipboard sync session.
@@ -949,7 +1017,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
 
-    let (mut primary, mut channel, _peer_hello, _tx) = negotiate_service_channel(
+    let (mut primary, mut channel, _peer_hello, _tx, _shared_mesh) = negotiate_service_channel(
         options.identity,
         &device_name,
         options.peer,
@@ -957,6 +1025,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         options.identity_bundle.as_ref(),
         handshake_deadline,
         Some(stop),
+        false,
     )?;
     println!(
         "Connected native clipboard channel to {} (Ctrl-C to stop)",
@@ -1044,60 +1113,6 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
         }
     }
     Ok(())
-}
-
-/// Opens a same-account `00150323` mesh session and waits briefly for the peer's
-/// `ReplySyncFrame` (`type = 2`) so the phone marks this device online before
-/// `distributedHardware` association and `rpcCamera.open`.
-pub(crate) fn sync_camera_peer(
-    identity: DidShort,
-    name: &str,
-    peer: SocketAddr,
-    bundle: &IdentityCertBundle,
-    stop: Option<&AtomicBool>,
-) -> Result<(PrimaryClient, MeshSession), Box<dyn std::error::Error>> {
-    let start = Instant::now();
-    let (mut primary, mesh) = open_mesh_initiator(
-        identity,
-        name,
-        peer,
-        bundle,
-        start + Duration::from_secs(8),
-        // The receiver's notification Mesh registers this DID as TYPE_PAD.
-        // HyperOS keeps a cached device_type immutable while the DID is online,
-        // so the camera's computer-type (14) registration is ignored unless the
-        // stale entry is taken offline first. The mirror pre-cast learned the
-        // same lesson the hard way; take camera through the identical reset.
-        true,
-        stop,
-    )?;
-    let MeshStage::Protected { key, .. } = &mesh.stage else {
-        return Err("未获得设备同步会话密钥".into());
-    };
-    let end = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < end {
-        ensure_not_cancelled(stop)?;
-        let mut iter = primary.tick()?.into_iter();
-        while let Some(msg) = iter.next() {
-            let is_reply_sync = if msg.kind == Some(KIND_ENCRYPTED) {
-                Envelope::parse(&msg.bytes)
-                    .ok()
-                    .and_then(|(env, _)| decode_kind41_payload(key, &env.body).ok())
-                    .filter(|plain| plain.first() == Some(&0))
-                    .and_then(|plain| mc_proto::pb::decode(&plain[1..]).ok())
-                    .is_some_and(|packet| matches!(mc_proto::pb::varint(&packet, 1), Some(1 | 2)))
-            } else {
-                false
-            };
-            if is_reply_sync {
-                primary.queued.extend(iter);
-                return Ok((primary, mesh));
-            }
-            primary.queued.push(msg);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    Ok((primary, mesh))
 }
 
 /// Proactively opens a same-account `00150323` logical connection to a peer and sends our
@@ -1196,7 +1211,6 @@ fn open_mesh_initiator(
             response_sent: true,
             synced: true,
         },
-        mc_seq: 1,
         peer_did: peer_hello.device.device_id,
     };
     Ok((primary, mesh))
@@ -1224,7 +1238,6 @@ enum MeshStage {
 
 pub(crate) struct MeshSession {
     stage: MeshStage,
-    mc_seq: u8,
     peer_did: String,
 }
 
@@ -1232,7 +1245,6 @@ impl MeshSession {
     fn new() -> Self {
         Self {
             stage: MeshStage::Idle,
-            mc_seq: 1,
             peer_did: String::new(),
         }
     }
@@ -1241,18 +1253,18 @@ impl MeshSession {
         matches!(self.stage, MeshStage::Protected { synced: true, .. })
     }
 
-    /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so camera
-    /// setup can keep reading this already-open `00150323` link instead of
-    /// dropping it as an opaque primary. Only an established, synced Mesh is
-    /// useful to the bridge.
-    pub(crate) fn into_camera_mesh(self) -> Option<(u8, Box<RecordKey>)> {
+    /// Hands the authenticated Mesh key to a `MirrorPrimaryBridge` so mirror
+    /// and camera setup can keep using this already-open `00150323` link
+    /// instead of dropping it as an opaque primary.
+    pub(crate) fn into_shared_mesh(self) -> Option<(u64, u8, Box<RecordKey>)> {
         match self.stage {
             MeshStage::Protected {
+                tx,
                 peer_seq,
                 key,
                 synced: true,
                 ..
-            } => Some((peer_seq, key)),
+            } => Some((tx, peer_seq, key)),
             _ => None,
         }
     }
@@ -1265,8 +1277,11 @@ impl MeshSession {
         let MeshStage::Protected { peer_seq, key, .. } = &self.stage else {
             return Ok(());
         };
-        let payload = encode_message_center_clipboard(self.mc_seq, msg);
-        self.mc_seq = self.mc_seq.wrapping_add(1) & 0x0f;
+        // The phone's own UniClip traffic uses the same sequence id for the
+        // broadcast version (`base[0] >> 1`) and for the MessageCenter topic
+        // item's low nibble. Keep both in sync instead of advancing a
+        // separate mesh counter.
+        let payload = encode_message_center_clipboard(msg.version & 0x0f, msg);
         let mut body = vec![*peer_seq, 1];
         body.extend_from_slice(&key.seal(&payload)?);
         let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
@@ -1616,11 +1631,16 @@ fn encode_trusted_device_info(
     let mut full_did = format!("{:0<64}", bundle.did_short);
     full_did.truncate(64);
 
+    let bundle_device_type = u8::try_from(bundle.device_type)
+        .ok()
+        .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
+        .unwrap_or_else(mc_proto::platform::lyra_device_type);
     let device_type = if notification_sync {
         u64::from(mc_proto::discovery::TYPE_PAD)
     } else {
-        u64::from(mc_proto::platform::lyra_device_type())
+        u64::from(bundle_device_type)
     };
+    let model_name = mc_proto::platform::model_name_for_device_type(bundle_device_type);
 
     let mut dev = mc_proto::pb::Encoder::new();
     dev.text(1, &local_name)
@@ -1628,72 +1648,25 @@ fn encode_trusted_device_info(
         .text(3, &full_did)
         .text(4, &uid_hex)
         .varint(10, 1)
-        .text(12, "6.0.456.10.fullCnRelease.0905162")
-        .bytes(
-            14,
-            &encode_service_info("com.milink.service", "universalClipboard"),
-        )
-        .bytes(14, &encode_service_info("pcmanager", "universalClipboard"))
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "cast",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "cast-remote",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "com.xiaomi.mirror",
-                "synergy",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info_with_data(
-                "pcmanager",
-                "synergy",
-                Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
-            ),
-        )
-        .bytes(
-            14,
-            &encode_service_info("com.milink.service", "distributedHardware"),
-        )
-        .bytes(
-            14,
-            &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
-        );
-    if notification_sync {
-        dev.bytes(
-            14,
-            &encode_service_info_with_data(
-                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
-                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
-                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
-            ),
-        );
-    }
+        .text(12, "6.0.456.10.fullCnRelease.0905162");
+    encode_local_services(&mut dev, notification_sync);
     if let Ok(group_info) = mc_identity::account_pair::build_same_account_trusted_group_info(bundle)
     {
         dev.bytes(15, &group_info);
     }
-    dev.varint(16, 1) // screen_state = 1 (on)
-        .varint(18, 16383)
-        .text(19, "cn")
-        .text(20, mc_proto::platform::model_name())
+    dev.varint(16, 1); // screen_state = 1 (on)
+    if bundle_device_type == mc_proto::discovery::TYPE_PC {
+        // Advertise LAN-only mediums (MEDIUM_LAN | MEDIUM_LAN1 = 384, no MEDIUM_P2P)
+        // in `NetworkDevice.supported_medium` (field 21) so HyperOS MiShare does not
+        // abort with `reason = 36018` (`MISHARE_P2P_CONFLICT`) when sending to `PC (4)`.
+        dev.varint(21, 128 | 256);
+    } else {
+        dev.varint(18, 16383);
+    }
+    dev.text(19, "cn")
+        .text(20, model_name)
         .text(23, &bundle.did_short)
-        .text(24, mc_proto::platform::model_name())
+        .text(24, model_name)
         .varint(26, 1)
         .varint(27, 1)
         .varint(28, 1)
@@ -1705,6 +1678,84 @@ fn encode_trusted_device_info(
         .text(39, &bundle.user_id)
         .varint(40, 1);
     dev.into_vec()
+}
+
+fn encode_local_services(dev: &mut mc_proto::pb::Encoder, notification_sync: bool) {
+    dev.bytes(
+        14,
+        &encode_service_info_with_data("com.milink.service", "universalClipboard", Some(&[1])),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data("pcmanager", "universalClipboard", Some(&[1])),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.miui.mishare.connectivity", "miLyraShare"),
+    )
+    .bytes(14, &encode_service_info("pcmanager", "miLyraShare"))
+    .bytes(14, &encode_service_info("pcmanager", "miLyraShareTransfer"))
+    .bytes(14, &encode_service_info("pcmanager", "miShareBasic"))
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.milink.service",
+            "publicMetadataVersion",
+            Some(&[0, 0]),
+        ),
+    )
+    .bytes(14, &encode_service_info("com.milink.service", "cameraP2P"))
+    .bytes(14, &encode_service_info("com.milink.service", "miHandoff"))
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "cast",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "cast-remote",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "com.xiaomi.mirror",
+            "synergy",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info_with_data(
+            "pcmanager",
+            "synergy",
+            Some(&mc_mirror::wire::SYNERGY_SERVICE_DATA),
+        ),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.milink.service", "distributedHardware"),
+    )
+    .bytes(
+        14,
+        &encode_service_info("com.xiaomi.trustservice", "mitrustservice"),
+    );
+    if notification_sync {
+        dev.bytes(
+            14,
+            &encode_service_info_with_data(
+                mc_core::notification::SERVICE_APP_NOTIFICATION_TRANS,
+                mc_core::notification::SERVICE_NAME_NOTIFICATION_TRANS,
+                Some(&mc_core::notification::SERVICE_DATA_NOTIFICATION_TRANS),
+            ),
+        );
+    }
 }
 
 fn authenticate_primary_link(
@@ -1818,7 +1869,16 @@ fn authenticate_primary_link(
     Ok(record_key)
 }
 
+type NegotiatedServiceChannel = (
+    PrimaryClient,
+    ChannelClient,
+    Hello,
+    u64,
+    Option<MeshSession>,
+);
+
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn negotiate_service_channel(
     identity: DidShort,
     name: &str,
@@ -1827,7 +1887,8 @@ pub(crate) fn negotiate_service_channel(
     identity_bundle: Option<&IdentityCertBundle>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
-) -> Result<(PrimaryClient, ChannelClient, Hello, u64), Box<dyn std::error::Error>> {
+    attach_mesh: bool,
+) -> Result<NegotiatedServiceChannel, Box<dyn std::error::Error>> {
     ensure_not_cancelled(stop)?;
     let started = Instant::now();
     let mut primary = PrimaryClient::open(peer, started)?;
@@ -1850,16 +1911,17 @@ pub(crate) fn negotiate_service_channel(
         })
         .map(|b| mc_identity::account_pair::build_uid_feature(&b.user_id));
 
-    // The caller pauses the notification Mesh before opening a mirror/camera
-    // (matching macOS), so this pre-cast is always the ordinary computer type
-    // (14). That is required for HyperOS to accept `com.xiaomi.mirror:synergy`
-    // when files are dropped into the mirror.
+    // The caller pauses the receiver Mesh before opening a mirror/camera.
+    // Registering this primary as the single computer-type `00150323` endpoint
+    // is required for HyperOS to accept mirror synergy and lets the mirror
+    // session itself carry UniversalClipboard traffic.
     let mut local_seq = 1_u64;
-    if service_name == mc_mirror::wire::SERVICE_MIRROR_CAST
+    let mut shared_mesh = None;
+    if attach_mesh
         && let Some(bundle) = identity_bundle
         && let Some(feature) = uid_feature.as_deref()
     {
-        if let Err(err) = sync_computer_device_info_on_primary(
+        match sync_computer_device_info_on_primary(
             &mut primary,
             &peer_hello,
             name,
@@ -1868,7 +1930,10 @@ pub(crate) fn negotiate_service_channel(
             deadline,
             stop,
         ) {
-            eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            Ok(mesh) => shared_mesh = Some(mesh),
+            Err(err) => {
+                eprintln!("-> mirror pre-cast 00150323 computer sync skipped: {err}");
+            }
         }
         local_seq = 2;
     }
@@ -1986,13 +2051,14 @@ pub(crate) fn negotiate_service_channel(
         for raw in channel.poll_raw()? {
             if let Some(mtu) = decode_negotiation_mtu(&raw) {
                 channel.set_mtu(mtu);
-                return Ok((primary, channel, peer_hello, tx));
+                return Ok((primary, channel, peer_hello, tx, shared_mesh));
             }
         }
     }
     Err("timed out waiting for secondary channel negotiation response".into())
 }
 
+#[allow(clippy::too_many_lines)]
 fn sync_computer_device_info_on_primary(
     primary: &mut PrimaryClient,
     peer_hello: &Hello,
@@ -2001,7 +2067,7 @@ fn sync_computer_device_info_on_primary(
     uid_feature: &[u8],
     deadline: Instant,
     stop: Option<&AtomicBool>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<MeshSession, Box<dyn std::error::Error>> {
     let local_seq = 1_u64;
     let tx = random_tx_id()?;
     primary.send(&announce::build_service_offer_with_seq(
@@ -2074,11 +2140,11 @@ fn sync_computer_device_info_on_primary(
         "-> mirror pre-cast 00150323 sent OfflineNotify (peer_seq={peer_seq_byte}, {} bytes)",
         offline.len()
     );
-    let off_wait = deadline.min(Instant::now() + Duration::from_millis(80));
+    let off_wait = deadline.min(Instant::now() + Duration::from_millis(30));
     while Instant::now() < off_wait {
         ensure_not_cancelled(stop)?;
         let _ = primary.tick_and_queue();
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let sync = build_mesh_sync_frame_with_options(local_name, bundle, false);
@@ -2088,10 +2154,10 @@ fn sync_computer_device_info_on_primary(
     primary.send(&packet)?;
     println!(
         "-> mirror pre-cast 00150323 sent SyncFrame (device_type={}, peer_seq={peer_seq_byte}, {} bytes)",
-        mc_proto::platform::lyra_device_type(),
+        bundle.device_type,
         sync.len()
     );
-    let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+    let reply_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
     let _ = primary.wait_until_with_stop(reply_deadline, stop, |msg| {
         if msg.kind != Some(KIND_ENCRYPTED) {
             return None;
@@ -2100,7 +2166,20 @@ fn sync_computer_device_info_on_primary(
         let plain = decode_kind41_payload(&record_key, &env.body).ok()?;
         (plain.first().copied() == Some(0)).then_some(())
     });
-    Ok(())
+    Ok(MeshSession {
+        stage: MeshStage::Protected {
+            tx,
+            peer_seq: peer_seq_byte,
+            key: Box::new(record_key),
+            response_sent: true,
+            // The phone accepted the logical 00150323 request and we sent
+            // SyncFrame on the same key. Keep this key on the cast primary so
+            // MessageCenter clipboard traffic uses the registration that is
+            // already open instead of waiting for a second offer.
+            synced: true,
+        },
+        peer_did: peer_hello.device.device_id.clone(),
+    })
 }
 
 /// Streams files dropped onto a `LiveScreen` mirror window over a secondary UDP/KCP
@@ -2361,7 +2440,46 @@ impl PrimaryClient {
     pub(crate) fn send(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.send_datagrams(bytes, now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
+        }
+        Ok(())
+    }
+
+    /// Drains every queued UDP datagram on a non-blocking primary socket,
+    /// ACKs KCP segments, replies to keepalive pings with v5 Pongs, and buffers
+    /// any other application messages in `self.queued`.
+    fn pump_keepalive_nonblocking(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            send_udp(&self.socket, &dgram, self.peer)?;
+        }
+        let mut buf = [0_u8; 4096];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.peer => {
+                    self.last_rx = Instant::now();
+                    let messages = self.endpoint.receive(&buf[..len], now)?;
+                    for dgram in self.endpoint.flush_datagrams(now)? {
+                        send_udp(&self.socket, &dgram, self.peer)?;
+                    }
+                    for msg in messages {
+                        if let Some(keepalive) = msg.keepalive_body()
+                            && let Some(counter) = keepalive_request_counter(&keepalive)
+                        {
+                            let own = self.endpoint.take_counter();
+                            let pong = Endpoint::keepalive_envelope(&Endpoint::build_pong_v5(
+                                own, counter,
+                            ));
+                            self.send(&pong)?;
+                        } else {
+                            self.queued.push(msg);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if crate::udp_recv_error_is_benign(&error) => break,
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -2369,7 +2487,7 @@ impl PrimaryClient {
     pub(crate) fn tick(&mut self) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2378,7 +2496,7 @@ impl PrimaryClient {
                 self.last_rx = Instant::now();
                 let messages = self.endpoint.receive(&buf[..len], now)?;
                 for dgram in self.endpoint.flush_datagrams(now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
                 for msg in messages {
                     if let Some(keepalive) = msg.keepalive_body()
@@ -2394,7 +2512,7 @@ impl PrimaryClient {
                 }
             }
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) if crate::udp_recv_error_is_benign(&error) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(out)
@@ -2476,7 +2594,7 @@ impl ChannelClient {
     fn send_plain(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.send_datagrams(bytes, now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(())
     }
@@ -2486,14 +2604,14 @@ impl ChannelClient {
         if cf.len() + 32 <= self.peer_mtu.min(usize::from(u16::MAX)) {
             let outer = socket_crypto::seal(&self.transport_key, cf)?;
             for dgram in self.endpoint.send_datagrams(&outer, now)? {
-                self.socket.send_to(&dgram, self.peer)?;
+                send_udp(&self.socket, &dgram, self.peer)?;
             }
         } else {
             let fragments =
                 socket_crypto::seal_channel_fragments(&self.transport_key, cf, self.peer_mtu)?;
             for frag in fragments {
                 for dgram in self.endpoint.send_datagrams(&frag, now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
             }
         }
@@ -2540,10 +2658,20 @@ impl ChannelClient {
         Ok(())
     }
 
+    /// Flushes any pending KCP timers/ACKs on this channel without draining
+    /// incoming application payloads.
+    fn flush_kcp(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        for dgram in self.endpoint.flush_datagrams(now)? {
+            send_udp(&self.socket, &dgram, self.peer)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn poll_raw(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2553,11 +2681,11 @@ impl ChannelClient {
                     out.push(msg.bytes);
                 }
                 for dgram in self.endpoint.flush_datagrams(now)? {
-                    self.socket.send_to(&dgram, self.peer)?;
+                    send_udp(&self.socket, &dgram, self.peer)?;
                 }
             }
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) if crate::udp_recv_error_is_benign(&error) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(out)
@@ -2567,7 +2695,7 @@ impl ChannelClient {
     pub(crate) fn poll_raw_batch(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
@@ -2579,13 +2707,12 @@ impl ChannelClient {
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                Err(error) if crate::udp_recv_error_is_benign(&error) => break,
                 Err(error) => return Err(error.into()),
             }
         }
         for dgram in self.endpoint.flush_datagrams(now)? {
-            self.socket.send_to(&dgram, self.peer)?;
+            send_udp(&self.socket, &dgram, self.peer)?;
         }
         Ok(out)
     }
@@ -2717,6 +2844,30 @@ impl ChannelClient {
     }
 }
 
+/// Sends one UDP datagram while tolerating the transient reset Windows may
+/// report after a previous datagram reached a retired peer port.
+///
+/// Reliable native links retransmit an unacknowledged message on a later tick,
+/// so discarding the single failed `send_to` is safe. Other socket errors still
+/// propagate instead of being hidden.
+fn send_udp(socket: &UdpSocket, bytes: &[u8], peer: SocketAddr) -> io::Result<()> {
+    match socket.send_to(bytes, peer) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Interrupted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn decode_kind41_payload(
     record_key: &RecordKey,
     body: &[u8],
@@ -2775,6 +2926,12 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("pdf") => "application/pdf",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         Some("txt" | "log" | "md") => "text/plain",
         Some("json") => "application/json",
         Some("zip") => "application/zip",
@@ -2832,6 +2989,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -2919,6 +3077,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -3063,6 +3222,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -3172,6 +3332,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(server_bundle),
             };
             receive_probe::run_udp_loop_with_clipboard(
@@ -3265,6 +3426,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: false,
+                discoverable_by_everyone: true,
                 identity_bundle: None,
             };
             receive_probe::run_udp_loop(&recv_sock, None, &options, &stop_clone).unwrap()
@@ -3310,7 +3472,7 @@ mod tests {
             did_long: "AAAAAAAA".to_owned(),
             did_short: "0F1E2D3C".to_owned(),
             uni_did: "test-unidid".to_owned(),
-            device_type: 14,
+            device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
             private_key_hex: "00".to_owned(),
             cert2_pem: String::new(),
             cert3_pem: String::new(),
@@ -3337,13 +3499,13 @@ mod tests {
         assert_eq!(model_20, model_24);
         assert_eq!(
             mc_proto::pb::varint(&fields, 2),
-            Some(u64::from(mc_proto::platform::lyra_device_type()))
+            Some(u64::from(bundle.device_type))
         );
         if cfg!(windows) {
             assert_eq!(
                 mc_proto::pb::varint(&fields, 2),
-                Some(14),
-                "computer-compatible main identity on every platform"
+                Some(u64::from(mc_proto::discovery::TYPE_OTHER_PC)),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
             );
             assert_eq!(model_20, "Windows PC");
             assert_eq!(os, "Windows");
@@ -3402,6 +3564,47 @@ mod tests {
             Some(u64::from(mc_proto::platform::lyra_device_type()))
         );
         assert!(device_type_reset_needed());
+
+        // Verify universalClipboard advertises capability bit [1] and core PC
+        // services (publicMetadataVersion, miLyraShareTransfer, cameraP2P) match HyperClix.
+        let services: Vec<(String, String, Option<Vec<u8>>)> = fields
+            .iter()
+            .filter(|f| f.number == 14)
+            .filter_map(|f| match &f.value {
+                mc_proto::pb::Field::Bytes(raw) => {
+                    let svc = mc_proto::pb::decode(raw).ok()?;
+                    Some((
+                        mc_proto::pb::text(&svc, 2)?,
+                        mc_proto::pb::text(&svc, 1)?,
+                        mc_proto::pb::bytes(&svc, 3).map(<[u8]>::to_vec),
+                    ))
+                }
+                mc_proto::pb::Field::Varint(_) | mc_proto::pb::Field::Text(_) => None,
+            })
+            .collect();
+        for app in ["com.milink.service", "pcmanager"] {
+            assert!(
+                services.iter().any(|(a, n, d)| {
+                    a == app && n == "universalClipboard" && d.as_deref() == Some(&[1][..])
+                }),
+                "missing universalClipboard capability bit for {app}"
+            );
+        }
+        assert!(services.iter().any(|(a, n, d)| {
+            a == "com.milink.service"
+                && n == "publicMetadataVersion"
+                && d.as_deref() == Some(&[0, 0][..])
+        }));
+        assert!(
+            services
+                .iter()
+                .any(|(a, n, _)| a == "pcmanager" && n == "miLyraShareTransfer")
+        );
+        assert!(
+            services
+                .iter()
+                .any(|(a, n, _)| a == "com.milink.service" && n == "cameraP2P")
+        );
     }
 
     #[test]
@@ -3416,6 +3619,7 @@ mod tests {
             None,
             started + Duration::from_secs(8),
             Some(&stop),
+            false,
         );
         let Err(error) = result else {
             panic!("a pre-cancelled handshake must not succeed");
@@ -3461,6 +3665,8 @@ mod tests {
             port: 35863,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            device_type: None,
+            source: PeerSource::Discovery,
         };
         let other = DiscoveredPeer {
             did: "11223344".to_owned(),
@@ -3469,6 +3675,8 @@ mod tests {
             port: 40000,
             uid_hash_hex: "0000".to_owned(),
             same_account: false,
+            device_type: None,
+            source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, &[stale, other.clone()]).unwrap();
 
@@ -3479,6 +3687,8 @@ mod tests {
             port: 38911,
             uid_hash_hex: "AF5F".to_owned(),
             same_account: true,
+            device_type: None,
+            source: PeerSource::Discovery,
         };
         save_cached_peers(&cache_path, std::slice::from_ref(&fresh)).unwrap();
 
@@ -3520,5 +3730,77 @@ mod tests {
 
         let expanded = expand_send_paths(&[top_file.clone(), folder, top_file.clone()]);
         assert_eq!(expanded, vec![top_file, f1, f2]);
+    }
+
+    #[test]
+    fn outbound_file_streams_carry_their_document_mime_and_unique_id() {
+        let info = FileInfo {
+            name: "年度总结.pdf".to_owned(),
+            size: 1_024,
+            id: "file_id_3".to_owned(),
+            hash: String::new(),
+            mime_type: "application/pdf".to_owned(),
+        };
+        let stream = file_stream_send(4, &info);
+
+        assert_eq!(stream.stream_id, 4);
+        assert_eq!(stream.filename, "年度总结.pdf");
+        assert_eq!(stream.content_length, 1_024);
+        assert_eq!(stream.mime_type, "application/pdf");
+        assert_eq!(stream.extra, "file_id_3");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            guess_mime(&dir.path().join("会议纪要.docx")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            guess_mime(&dir.path().join("报价单.xlsx")),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+    }
+
+    #[test]
+    fn primary_nonblocking_keepalive_pump_acks_and_replies_during_long_transfers() {
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let started = Instant::now();
+        let mut primary = PrimaryClient::open(peer_addr, started).unwrap();
+        primary.socket.set_nonblocking(true).unwrap();
+        let client_addr =
+            SocketAddr::from(([127, 0, 0, 1], primary.socket.local_addr().unwrap().port()));
+
+        let mut peer_ep = Endpoint::new();
+        let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(7));
+        for dgram in peer_ep.send_datagrams(&ping, 100).unwrap() {
+            peer_sock.send_to(&dgram, client_addr).unwrap();
+        }
+
+        let mut buf = [0_u8; 4096];
+        let mut saw_pong = false;
+        for _ in 0..10 {
+            primary.pump_keepalive_nonblocking().unwrap();
+            while let Ok((len, from)) = peer_sock.recv_from(&mut buf) {
+                assert_eq!(from, client_addr);
+                for msg in peer_ep.receive(&buf[..len], 120).unwrap() {
+                    if msg.keepalive_body().is_some() {
+                        saw_pong = true;
+                    }
+                }
+            }
+            if saw_pong {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_pong,
+            "primary keepalive pump must answer peer ping with Pong while streaming TCP"
+        );
+        // Peer KCP must have received ACK so flush never returns SessionError::Unreachable.
+        assert!(peer_ep.flush_datagrams(30_000).is_ok());
     }
 }

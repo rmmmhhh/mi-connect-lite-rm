@@ -7,7 +7,7 @@
 use mc_proto::message_center::{
     MODULE_ID_MESSAGE_CENTER as PROTO_MODULE_ID_MESSAGE_CENTER,
     STATIC_TOPIC_ID_CLIPBOARD as PROTO_STATIC_TOPIC_ID_CLIPBOARD, decode_topics,
-    encode_dynamic_topic,
+    encode_static_topic,
 };
 use mc_proto::pb::{self, Encoder, PbError};
 
@@ -396,7 +396,11 @@ pub const STATIC_TOPIC_ID_CLIPBOARD: u8 = PROTO_STATIC_TOPIC_ID_CLIPBOARD;
 #[must_use]
 pub fn encode_message_center_clipboard(seq: u8, msg: &BroadcastMessage) -> Vec<u8> {
     let (base, extend) = msg.encode();
-    encode_dynamic_topic(TOPIC_NAME, seq, &base, &extend)
+    // Match the phone's own `universalClipboard` broadcast, which uses the
+    // static topic ID 2 rather than a dynamic `0xff` topic header. Older
+    // HyperOS builds can subscribe only to the static ID, so the dynamic form
+    // was accepted by newer phones but silently ignored by them.
+    encode_static_topic(STATIC_TOPIC_ID_CLIPBOARD, seq, &base, &extend)
 }
 
 /// Decodes a `00150323` `MessageCenter` kind-41 payload (`module_id = 1`) and returns
@@ -535,6 +539,14 @@ mod tests {
             let msg = BroadcastMessage::from_text(text);
             let wire = encode_message_center_clipboard(5, &msg);
             assert_eq!(wire[0], MODULE_ID_MESSAGE_CENTER);
+            let items = decode_topics(&wire).expect("message center topics");
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                items[0].static_topic_id,
+                Some(STATIC_TOPIC_ID_CLIPBOARD),
+                "clipboard sends use the same static topic ID 2 as the phone"
+            );
+            assert_eq!(items[0].seq, 5);
             let (seq, decoded) = decode_message_center_clipboard(&wire)
                 .expect("decodes")
                 .expect("clipboard topic");
@@ -542,6 +554,17 @@ mod tests {
             assert_eq!(decoded, msg);
             assert_eq!(decoded.preferred_text().unwrap(), text);
         }
+    }
+
+    #[test]
+    fn clipboard_topic_and_broadcast_use_the_same_sequence() {
+        let msg = BroadcastMessage::from_text_with_sequence("same sequence", 0x29);
+        let wire = encode_message_center_clipboard(msg.version & 0x0f, &msg);
+        let items = decode_topics(&wire).unwrap();
+        assert_eq!(items[0].seq, 0x09);
+        let decoded = BroadcastMessage::decode(&items[0].base, &items[0].extend).unwrap();
+        assert_eq!(decoded.version, 0x29);
+        assert_eq!(decoded.version & 0x0f, items[0].seq);
     }
 
     fn wrap_message_center_topic_protocol(topic_protocol: &[u8]) -> Vec<u8> {

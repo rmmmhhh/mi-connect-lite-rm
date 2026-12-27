@@ -22,7 +22,7 @@
 ## 代码入口
 
 - `src/main.rs`：单实例互斥、`AppUserModelID`、托盘常驻；隐藏的 `RootView` 面板与快传小窗在这里创建。支持 `--screenshot <dir>` 离屏截图模式。
-- `src/app.rs`：`RootView` 状态、分页（互传 / 剪贴板 / 账号 / 设置）、服务事件轮询、通知/验证码展示与空闲工作集回收。
+- `src/app.rs`：`RootView` 状态、分页（互传 / 剪贴板 / 通知 / 账号 / 设置）、服务事件轮询、通知/验证码展示与空闲工作集回收。
 - `src/service.rs`、`src/login.rs`：后台接收/发现线程与进程内 Passport 扫码登录。
 - `src/mirror/`、`src/camera/`：Media Foundation 解码与 D3D11 直出、覆盖窗口（`overlay.rs`）、音频、输入映射、独立应用选择器和诊断日志。
 - `src/tray.rs`、`src/drop_shelf.rs`、`src/ui.rs`、`src/input.rs`：Win32 托盘、托盘快传小窗、WinUI 3 / Fluent 2 自绘组件与 IME 文本输入。

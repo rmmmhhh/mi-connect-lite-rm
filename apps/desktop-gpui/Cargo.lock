@@ -3092,14 +3092,14 @@ dependencies = [
 
 [[package]]
 name = "mc-ble"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mc-clipboard"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clipboard-win",
  "mc-proto",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-ble",
  "serde",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "mc-daemon"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "mc-ble",
@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "mc-discovery"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hickory-proto",
  "if-addrs",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "mc-express"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "ring",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "mc-identity"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes",
  "base64",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mirror"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "rustix",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "mc-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "thiserror 2.0.21",
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "mc-transport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "thiserror 2.0.21",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "mcl-desktop-gpui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "gpui",
  "gpui_platform",

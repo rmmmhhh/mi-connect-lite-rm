@@ -142,3 +142,129 @@ pub fn client_size(hwnd: isize) -> Option<(u32, u32)> {
         }
     }
 }
+
+/// Portions of the GPU popup covered by the lock card and tooltip.
+/// Coordinates are relative to the popup, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OverlayClip {
+    width: i32,
+    height: i32,
+    cuts: [Option<[i32; 4]>; 2],
+}
+
+impl OverlayClip {
+    pub(super) fn new(
+        target: gpui::Bounds<gpui::Pixels>,
+        covers: [Option<gpui::Bounds<gpui::Pixels>>; 2],
+        scale: f32,
+    ) -> Option<Self> {
+        if covers == [None, None] {
+            return None;
+        }
+        // Match the separate origin/extent rounding in place_overlay_window.
+        let x = (f32::from(target.left()) * scale).round();
+        let y = (f32::from(target.top()) * scale).round();
+        let width = (f32::from(target.size.width) * scale).round() as i32;
+        let height = (f32::from(target.size.height) * scale).round() as i32;
+        let cuts = covers.map(|cover| {
+            let rect = cover?;
+            let left = ((f32::from(rect.left()) * scale).floor() - x) as i32;
+            let top = ((f32::from(rect.top()) * scale).floor() - y) as i32;
+            let right = ((f32::from(rect.right()) * scale).ceil() - x) as i32;
+            let bottom = ((f32::from(rect.bottom()) * scale).ceil() - y) as i32;
+            (left.max(0) < right.min(width) && top.max(0) < bottom.min(height))
+                .then_some([left, top, right, bottom])
+        });
+        (cuts != [None, None]).then_some(Self {
+            width,
+            height,
+            cuts,
+        })
+    }
+
+    fn region(self) -> Option<windows::Win32::Graphics::Gdi::HRGN> {
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR,
+        };
+        // SAFETY: GDI receives owned regions. Only the output may escape,
+        // and the caller must release it if Windows does not take ownership.
+        unsafe {
+            let video = CreateRectRgn(0, 0, self.width, self.height);
+            if video.is_invalid() {
+                return None;
+            }
+            for [left, top, right, bottom] in self.cuts.into_iter().flatten() {
+                let cut = CreateRectRgn(left, top, right, bottom);
+                if cut.is_invalid() {
+                    let _ = DeleteObject(video.into());
+                    return None;
+                }
+                let result = CombineRgn(Some(video), Some(video), Some(cut), RGN_DIFF);
+                let _ = DeleteObject(cut.into());
+                if result == RGN_ERROR {
+                    let _ = DeleteObject(video.into());
+                    return None;
+                }
+            }
+            Some(video)
+        }
+    }
+}
+
+/// Apply a temporary hole without moving the swapchain or changing hit testing.
+pub(super) fn apply_clip(hwnd: isize, clip: Option<OverlayClip>) -> bool {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
+    if hwnd == 0 {
+        return false;
+    }
+    let region = if let Some(clip) = clip {
+        let Some(region) = clip.region() else {
+            return false;
+        };
+        Some(region)
+    } else {
+        None
+    };
+    // SAFETY: only called on the UI thread for the live overlay. A successful
+    // SetWindowRgn transfers the HRGN to Windows; NULL restores the full popup.
+    unsafe {
+        if SetWindowRgn(HWND(hwnd as *mut core::ffi::c_void), region, true) != 0 {
+            return true;
+        }
+        if let Some(region) = region {
+            let _ = DeleteObject(region.into());
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, point, px, size};
+    use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
+
+    #[test]
+    fn lock_card_and_tooltip_exclude_only_intersecting_physical_pixels() {
+        let target = Bounds::new(point(px(12.), px(20.)), size(px(300.), px(600.)));
+        let card = Bounds::new(point(px(0.), px(0.)), size(px(340.), px(80.)));
+        let tip = Bounds::new(point(px(270.), px(100.)), size(px(120.), px(30.)));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let clip = OverlayClip::new(target, [Some(card), Some(tip)], scale).unwrap();
+            let region = clip.region().unwrap();
+            // Exercise real Windows GDI without opening a desktop window.
+            let under_card = unsafe { PtInRegion(region, 12, (59. * scale) as i32) }.as_bool();
+            let below_card = unsafe { PtInRegion(region, 12, (60. * scale) as i32) }.as_bool();
+            let inside = unsafe { PtInRegion(region, (270. * scale) as i32, (90. * scale) as i32) }
+                .as_bool();
+            let beside = unsafe { PtInRegion(region, (250. * scale) as i32, (90. * scale) as i32) }
+                .as_bool();
+            let below = unsafe { PtInRegion(region, (270. * scale) as i32, (120. * scale) as i32) }
+                .as_bool();
+            let _ = unsafe { DeleteObject(region.into()) };
+            assert!(!under_card && below_card && !inside && beside && below);
+        }
+        let outside = Bounds::new(point(px(312.), px(100.)), tip.size);
+        assert!(OverlayClip::new(target, [None, Some(outside)], 1.5).is_none());
+    }
+}

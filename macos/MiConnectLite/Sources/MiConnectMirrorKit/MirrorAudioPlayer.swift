@@ -12,6 +12,7 @@ final class MirrorAudioPlayer: @unchecked Sendable {
         let converter: AVAudioConverter?
         let codec: MirrorAudioPacket.Codec
         var queuedFrames: AVAudioFrameCount = 0
+        var consecutiveDrops = 0
         var generation = 0
 
         init?(packet: MirrorAudioPacket) {
@@ -44,6 +45,7 @@ final class MirrorAudioPlayer: @unchecked Sendable {
             }
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+            engine.prepare()
         }
 
         func matches(_ packet: MirrorAudioPacket) -> Bool {
@@ -132,8 +134,9 @@ final class MirrorAudioPlayer: @unchecked Sendable {
     }
 
     func enqueue(_ packet: MirrorAudioPacket, streamID: UUID) {
+        let maxSubmissions = MirrorAudioPolicy.maxSubmissions
         guard intake.withLock({
-            guard submissions < 8 else { return false }
+            guard submissions < maxSubmissions else { return false }
             submissions += 1
             return true
         }) else { return }
@@ -164,6 +167,12 @@ final class MirrorAudioPlayer: @unchecked Sendable {
             output?.player.volume = volume
         }
         guard let output, let buffer = output.decode(packet) else { return }
+        if let channels = buffer.floatChannelData {
+            let count = Int(buffer.frameLength)
+            for channel in 0..<Int(buffer.format.channelCount) {
+                MirrorAudioPolicy.softLimit(channels[channel], count: count)
+            }
+        }
         if !output.engine.isRunning {
             do {
                 try output.engine.start()
@@ -177,16 +186,25 @@ final class MirrorAudioPlayer: @unchecked Sendable {
             }
         }
         let frames = buffer.frameLength
-        if output.queuedFrames + frames > AVAudioFrameCount(output.pcmFormat.sampleRate * 0.15) {
-            // Drop stale playback after device or network stalls and resume from current audio.
+        let maxQueuedFrames = MirrorAudioPolicy.maxQueuedFrames(sampleRate: packet.sampleRate)
+        if output.queuedFrames + frames > maxQueuedFrames {
+            // Prefer dropping only the incoming packet over tearing down buffered audio on jitter.
+            output.consecutiveDrops += 1
+            if output.consecutiveDrops < MirrorAudioPolicy.maxSubmissions {
+                return
+            }
+            // Only hard-reset if the queue stopped draining completely.
+            output.consecutiveDrops = 0
             output.generation += 1
             output.player.stop()
             output.queuedFrames = 0
+        } else {
+            output.consecutiveDrops = 0
         }
         let generation = output.generation
         let outputID = output.id
         output.queuedFrames += frames
-        output.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        output.player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
             self?.queue.async { [weak self] in
                 guard let current = self?.output, current.id == outputID,
                       current.generation == generation else { return }

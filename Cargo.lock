@@ -29,28 +29,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
-name = "aws-lc-rs"
-version = "1.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
-dependencies = [
- "aws-lc-sys",
- "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "pkg-config",
-]
-
-[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,8 +92,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -153,15 +129,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
 dependencies = [
  "error-code",
-]
-
-[[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -299,12 +266,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
-
-[[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
@@ -701,16 +662,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.4",
- "libc",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -736,14 +687,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mc-ble"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mc-clipboard"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clipboard-win",
  "mc-proto",
@@ -753,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "mc-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-ble",
  "serde",
@@ -762,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "mc-daemon"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "mc-ble",
@@ -786,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "mc-discovery"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hickory-proto",
  "if-addrs",
@@ -796,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "mc-express"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "ring",
@@ -805,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ffi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-ble",
  "mc-core",
@@ -819,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "mc-identity"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes",
  "base64",
@@ -845,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mirror"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "rustix",
@@ -855,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "mc-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "thiserror",
@@ -863,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "mc-transport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mc-proto",
  "thiserror",
@@ -937,12 +888,6 @@ dependencies = [
  "der",
  "spki",
 ]
-
-[[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "portable-atomic"
@@ -1079,7 +1024,6 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
- "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -1104,7 +1048,6 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",

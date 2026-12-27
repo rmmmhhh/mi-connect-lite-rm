@@ -5,7 +5,7 @@ param(
     [string] $Output,
     [string] $Runtime,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$')]
-    [string] $Version = '0.2.3'
+    [string] $Version = '0.2.4'
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../../..").Path

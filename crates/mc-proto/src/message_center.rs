@@ -133,6 +133,34 @@ pub fn encode_dynamic_topic(topic_name: &str, seq: u8, base: &[u8], extend: &[u8
     encode_addressed_topic(topic_name, seq, base, extend, None)
 }
 
+/// Encodes a static-topic `MessageCenter` kind-41 payload (`module_id = 1`).
+///
+/// Static topic IDs come from `message_center_certificate.json` (for example
+/// `2 = topic.name:universalClipboard`). `HyperOS` devices also send the
+/// clipboard updates in this compact form: a `protocol_flag` byte followed by
+/// `[topic_id, (base_len << 4) | seq, base..., extend...]`, with no
+/// `PrependHeaderTopic` (`0xff`) dynamic-topic header. `base` is truncated to
+/// 15 bytes and `extend` to 16,383 bytes if larger than the wire encoding
+/// permits.
+///
+/// `topic_id` should be a static topic ID in `1..=0xfd`.
+#[must_use]
+pub fn encode_static_topic(topic_id: u8, seq: u8, base: &[u8], extend: &[u8]) -> Vec<u8> {
+    let seq_nibble = seq & 0x0f;
+    let base_slice = &base[..base.len().min(0x0f)];
+    let extend_slice = &extend[..extend.len().min(0x3fff)];
+
+    let mut topic_protocol = Vec::with_capacity(4 + base_slice.len() + extend_slice.len());
+    topic_protocol.push(0x00); // protocol_flag = 0 (connect topic list)
+    topic_protocol.push(topic_id);
+    let base_len_nibble = u8::try_from(base_slice.len()).unwrap_or(0x0f);
+    topic_protocol.push((base_len_nibble << 4) | seq_nibble);
+    topic_protocol.extend_from_slice(base_slice);
+    encode_topic_len(extend_slice.len(), &mut topic_protocol);
+    topic_protocol.extend_from_slice(extend_slice);
+    wrap_topic_protocol(&topic_protocol)
+}
+
 /// Encodes an optional source and destination short DID for directed topics.
 #[must_use]
 pub fn encode_addressed_topic(
@@ -181,8 +209,12 @@ pub fn encode_addressed_topic(
     encode_topic_len(extend_slice.len(), &mut topic_protocol);
     topic_protocol.extend_from_slice(extend_slice);
 
+    wrap_topic_protocol(&topic_protocol)
+}
+
+fn wrap_topic_protocol(topic_protocol: &[u8]) -> Vec<u8> {
     let mut mc_frame = Encoder::new();
-    mc_frame.bytes(1, &topic_protocol);
+    mc_frame.bytes(1, topic_protocol);
 
     let mut outer = Encoder::new();
     outer
@@ -314,5 +346,17 @@ mod tests {
     #[test]
     fn non_message_center_payload_returns_empty() {
         assert_eq!(decode_topics(&[0x00, 0x08, 0x01]).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn static_topic_round_trips_without_a_dynamic_header() {
+        let wire = encode_static_topic(STATIC_TOPIC_ID_CLIPBOARD, 0x1a, &[0x00, 236], b"hello");
+        let decoded = decode_topics(&wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].static_topic_id, Some(STATIC_TOPIC_ID_CLIPBOARD));
+        assert_eq!(decoded[0].topic_name, "topic.name:universalClipboard");
+        assert_eq!(decoded[0].seq, 0x0a);
+        assert_eq!(decoded[0].base, vec![0x00, 236]);
+        assert_eq!(decoded[0].extend, b"hello");
     }
 }

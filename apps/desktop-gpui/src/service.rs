@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mc_core::peers::{DiscoveredPeer, PeerSnapshot, plan_probes, sort_peers};
+use mc_core::peers::{DiscoveredPeer, PeerSnapshot, PeerSource, plan_probes, sort_peers};
 use mc_daemon::NativeEvent;
 use mc_daemon::native_send;
 use mc_daemon::receive_probe::{self, OfferMode, ReceiveOptions, ServiceCommand};
@@ -36,6 +36,23 @@ pub enum ServiceEvent {
     Stopped,
     /// The receiver loop returned an error before exiting.
     WorkerError(String),
+    /// Live progress and transfer speed update for an active file receive or send.
+    FileTransferProgress(mc_core::file_notification::TransferProgress),
+    /// An incoming file offer requires explicit approval on this computer.
+    FileTransferApprovalRequested {
+        /// Correlation ID to pass back to `Service::respond_file_offer`.
+        offer_id: u64,
+        /// Sender peer short device ID.
+        peer_did: String,
+        /// Sender display name from the offer (may be empty).
+        sender_name: String,
+        /// File count in the offer.
+        file_count: usize,
+        /// Combined size in bytes.
+        total_bytes: u64,
+        /// Human-readable file summary.
+        summary: String,
+    },
     /// A file was published to the inbox.
     FileReceived {
         /// Published full file path on disk.
@@ -49,8 +66,12 @@ pub enum ServiceEvent {
     PeerConnected {
         /// Peer short device id.
         did: String,
+        /// Peer source `ip:port` observed on the primary link.
+        addr: String,
         /// Whether the peer shares the signed-in Xiaomi account.
         same_account: bool,
+        /// Optional Lyra device type advertised in the peer's `Hello`.
+        device_type: Option<u8>,
     },
     /// A peer's primary link closed.
     PeerDisconnected {
@@ -71,6 +92,10 @@ pub enum ServiceEvent {
     PeersDiscovered {
         /// Nearby devices, same-account peers first.
         peers: Vec<Discovered>,
+        /// Previously cached `ip:port` endpoints proven unreachable or
+        /// superseded in this round, so the UI drops stale `Connected`/`Manual`
+        /// entries before overlaying.
+        evicted_targets: Vec<String>,
     },
     /// Result of probing a user-supplied `IP:port` address directly.
     ManualPeerProbed {
@@ -172,10 +197,37 @@ pub struct Discovered {
     pub port: u16,
     /// Whether the peer shares the signed-in Xiaomi account.
     pub same_account: bool,
+    /// Optional Lyra device type (`14` / `21` for computers).
+    pub device_type: Option<u8>,
+    /// How this endpoint was obtained; `Manual`/`Connected` outrank discovery
+    /// when results are merged.
+    pub source: mc_core::peers::PeerSource,
+}
+
+impl Discovered {
+    /// Whether this peer advertises itself as a computer rather than a phone or tablet.
+    #[must_use]
+    pub const fn is_computer(&self) -> bool {
+        match self.device_type {
+            Some(dt) => mc_core::peers::is_computer_device_type(dt),
+            None => false,
+        }
+    }
+}
+
+impl mc_core::peers::PeerObservation for Discovered {
+    fn peer_did(&self) -> &str {
+        &self.did
+    }
+
+    fn peer_source(&self) -> mc_core::peers::PeerSource {
+        self.source
+    }
 }
 
 /// Owns the receiver worker thread and the event queue it feeds.
 pub struct Service {
+    pub file_router: Arc<receive_probe::MirrorFileRouter>,
     stop: Option<Arc<AtomicBool>>,
     join: Option<JoinHandle<()>>,
     events: Arc<Mutex<Vec<QueuedEvent>>>,
@@ -195,6 +247,9 @@ pub struct Service {
     /// Set while a discovery round or a send is running, so the UI can
     /// refuse to stack a second one on top.
     busy: Arc<AtomicBool>,
+    /// The next discovery round replaces the visible snapshot instead of
+    /// retaining recently seen peers (manual refresh button).
+    strict_discovery: bool,
     /// Control channel into the running receiver (runtime toggles that must
     /// not restart the service, such as notification sync).
     commands: Option<Sender<ServiceCommand>>,
@@ -254,10 +309,15 @@ impl Service {
     /// Builds a stopped service handle.
     #[must_use]
     pub fn new() -> Self {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
         Self {
+            file_router: Arc::new(receive_probe::MirrorFileRouter::new(move |event| {
+                queue_event(&sink, None, map_event(event))
+            })),
             stop: None,
             join: None,
-            events: Arc::new(Mutex::new(Vec::new())),
+            events,
             generation: 0,
             identity: (None, String::new()),
             name: String::new(),
@@ -265,6 +325,7 @@ impl Service {
             peer_snapshot: Arc::new(Mutex::new(PeerSnapshot::default())),
             started_at: Instant::now(),
             busy: Arc::new(AtomicBool::new(false)),
+            strict_discovery: false,
             commands: None,
             listen_port: Arc::new(AtomicU16::new(0)),
         }
@@ -325,6 +386,7 @@ impl Service {
         let notification_sources = settings.notification_sources.clone();
         let profiles = settings.notification_profiles.clone();
         let use_account = settings.use_account;
+        let discoverable_by_everyone = settings.discoverable_by_everyone;
         self.reap_finished_worker();
         if self.is_running() {
             return Ok(false);
@@ -360,7 +422,13 @@ impl Service {
 
         let inbox_dir = inbox;
         let (command_tx, command_rx) = std::sync::mpsc::channel();
-        // Apply the saved filter before the worker processes its first packet.
+        // Apply all saved policies before the worker processes its first packet.
+        let _ = command_tx.send(ServiceCommand::SetTransferApproval {
+            require_approval: settings
+                .notification_prefs
+                .transfer
+                .require_transfer_approval,
+        });
         let _ = command_tx.send(ServiceCommand::SetNotificationProfiles(profiles));
         let _ = command_tx.send(ServiceCommand::SetNotificationSources(notification_sources));
         let join = thread::Builder::new()
@@ -396,6 +464,7 @@ impl Service {
                     clipboard,
                     external_clipboard: false,
                     notification_sync,
+                    discoverable_by_everyone,
                     identity_bundle: bundle,
                 };
                 let sink = Arc::clone(&events);
@@ -434,6 +503,7 @@ impl Service {
     pub fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::SeqCst);
+            self.nudge_service_socket();
         }
         if let Some(join) = self.join.take() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -442,6 +512,11 @@ impl Service {
             }
             if join.is_finished() {
                 let _ = join.join();
+            } else {
+                crate::logger::write_line(
+                    "WARN",
+                    "停止接收服务超时（5s），旧线程仍未退出，可能仍占用监听端口",
+                );
             }
             // A stuck worker is left detached; process exit reclaims it.
         }
@@ -454,6 +529,22 @@ impl Service {
         if self.generation == 0 {
             self.generation = 1;
         }
+    }
+
+    /// Updates the destination directory for incoming files without restarting
+    /// the running receiver.
+    pub fn set_inbox_dir(&self, dir: PathBuf) -> bool {
+        self.send_command(ServiceCommand::SetInboxDir(dir))
+    }
+
+    /// Toggles whether incoming file offers require explicit user approval.
+    pub fn set_transfer_approval(&self, require_approval: bool) -> bool {
+        self.send_command(ServiceCommand::SetTransferApproval { require_approval })
+    }
+
+    /// Accepts or rejects a pending incoming file transfer offer.
+    pub fn respond_file_offer(&self, offer_id: u64, accept: bool) -> bool {
+        self.send_command(ServiceCommand::RespondFileOffer { offer_id, accept })
     }
 
     /// Toggles lock-screen notification sync on the running receiver without
@@ -476,6 +567,25 @@ impl Service {
         profiles: mc_core::notification::NotificationProfiles,
     ) -> bool {
         self.send_command(ServiceCommand::SetNotificationProfiles(profiles))
+    }
+
+    /// Adds a verified same-account peer IP to the running receiver's mDNS
+    /// unicast allowlist (used when `discoverable_by_everyone` is disabled).
+    pub fn allow_peer_ip(&self, ip: IpAddr) -> bool {
+        self.send_command(ServiceCommand::AllowPeerIp(ip))
+    }
+
+    /// Evicts any cached or live endpoint for `did` whose IP differs from
+    /// `observed_ip` (e.g. after a phone moved to a new DHCP IP).
+    pub fn forget_stale_did_ip(&self, did: &str, observed_ip: &str) {
+        if let Ok(mut guard) = self.peer_snapshot.lock() {
+            guard.forget_did_if_ip_differs(did, observed_ip);
+        }
+        let cache_path = native_send::default_peer_cache_path();
+        let mut cached = native_send::load_cached_peers(&cache_path);
+        if mc_core::peers::prune_stale_did_ip(&mut cached, did, observed_ip) > 0 {
+            let _ = native_send::write_cached_peers(&cache_path, &cached);
+        }
     }
 
     /// Returns a lightweight handle that outlives a receiver restart and
@@ -534,6 +644,7 @@ impl Service {
 
     /// Posts one command to the receiver loop.
     fn send_command(&self, command: ServiceCommand) -> bool {
+        self.file_router.update(&command);
         let sent = self
             .commands
             .as_ref()
@@ -590,6 +701,7 @@ impl Service {
         if self.busy.swap(true, Ordering::SeqCst) {
             return false;
         }
+        let strict = std::mem::take(&mut self.strict_discovery);
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.busy);
         let snapshot = Arc::clone(&self.peer_snapshot);
@@ -676,25 +788,34 @@ impl Service {
                     );
                     mc_core::peers::resolve_names(&mut fresh, &names);
                 }
+                let mut evicted_targets: Vec<String> = Vec::new();
                 if !plan.targets.is_empty() {
-                    let (probed, _failures) = native_send::probe_peers_batch(
+                    let (probed, failures) = native_send::probe_peers_batch(
                         identity,
                         &device_name,
                         &plan.targets,
                         non_zero,
                         Duration::from_millis(1800),
                     );
-                    for peer in probed {
-                        if let Some(found) = fresh
-                            .iter_mut()
-                            .find(|p| p.did.eq_ignore_ascii_case(&peer.did))
+                    mc_core::peers::resolve_names(&mut fresh, &probed);
+                    fresh.extend(probed.iter().cloned());
+                    evicted_targets = mc_core::peers::evictable_probe_targets(
+                        &plan.targets,
+                        &probed,
+                        &failures,
+                        &fresh,
+                        &cached,
+                    );
+                    if !evicted_targets.is_empty() {
+                        let mut updated_cache = cached;
+                        if mc_core::peers::prune_unreachable_endpoints(
+                            &mut updated_cache,
+                            &evicted_targets,
+                        ) > 0
                         {
-                            mc_core::peers::resolve_names(std::slice::from_mut(found), &[peer]);
-                        } else {
-                            fresh.push(peer);
+                            let _ = native_send::write_cached_peers(&cache_path, &updated_cache);
                         }
                     }
-                    mc_core::peers::resolve_names(&mut fresh, &cached);
                 }
 
                 if !fresh.is_empty() {
@@ -702,7 +823,11 @@ impl Service {
                 }
 
                 let mut merged = if let Ok(mut guard) = snapshot.lock() {
-                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), None);
+                    if !evicted_targets.is_empty() {
+                        guard.forget_endpoints(&evicted_targets);
+                    }
+                    let ttl = if strict { Some(0.0) } else { None };
+                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), ttl);
                     guard
                         .peers
                         .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
@@ -721,12 +846,17 @@ impl Service {
                         ip: peer.ip,
                         port: peer.port,
                         same_account: peer.same_account,
+                        device_type: peer.device_type,
+                        source: peer.source,
                     })
                     .collect();
                 queue_event(
                     &events,
                     None,
-                    ServiceEvent::PeersDiscovered { peers: discovered },
+                    ServiceEvent::PeersDiscovered {
+                        peers: discovered,
+                        evicted_targets,
+                    },
                 );
                 busy.store(false, Ordering::SeqCst);
             });
@@ -737,8 +867,24 @@ impl Service {
         true
     }
 
+    /// Runs one discovery round for the explicit「刷新」button. Peers not
+    /// seen in this round are dropped immediately instead of remaining in the
+    /// 30-minute live snapshot; the connected peer is preserved by the UI.
+    pub fn discover_strict(&mut self) -> bool {
+        self.strict_discovery = true;
+        let started = self.discover();
+        if !started {
+            self.strict_discovery = false;
+        }
+        started
+    }
+
     /// Probes a single manually entered `ip:port` address via Lyra Hello and
     /// merges a responding peer into `peers.json` and the live snapshot.
+    ///
+    /// The responding endpoint is marked [`PeerSource::Manual`] so a later
+    /// mDNS refresh with a conflicting (for example misparsed) address cannot
+    /// replace it.
     pub fn probe_manual(&self, raw_addr: String) -> bool {
         let Some(identity) = self.identity.0 else {
             return false;
@@ -778,6 +924,10 @@ impl Service {
                         let cache =
                             native_send::load_cached_peers(&native_send::default_peer_cache_path());
                         mc_core::peers::resolve_names(std::slice::from_mut(&mut peer), &cache);
+                        // The user entered this address and it answered Hello,
+                        // so it outranks mDNS for the same DID until replaced
+                        // by something stronger (a live connection).
+                        PeerSource::mark_manual(&mut peer);
                         let _ = native_send::save_cached_peers(
                             &native_send::default_peer_cache_path(),
                             std::slice::from_ref(&peer),
@@ -789,6 +939,7 @@ impl Service {
                                 None,
                             );
                         }
+                        let verified = peer.source;
                         queue_event(
                             &events,
                             None,
@@ -799,6 +950,8 @@ impl Service {
                                     ip: peer.ip,
                                     port: peer.port,
                                     same_account: peer.same_account,
+                                    device_type: peer.device_type,
+                                    source: verified,
                                 }),
                                 error: None,
                             },
@@ -860,7 +1013,21 @@ impl Service {
                     timeout: std::time::Duration::from_secs(120),
                     identity_bundle: bundle,
                 };
-                let outcome = native_send::send_files(&options);
+                let send_id = format!("tx-{}", mc_daemon::now_millis());
+                let outcome = native_send::send_files_with_progress(
+                    &options,
+                    |filename, transferred, total, rate| {
+                        let progress = mc_core::file_notification::TransferProgress::new(
+                            send_id.clone(),
+                            mc_core::file_notification::TransferDirection::Send,
+                            filename,
+                            transferred,
+                            total,
+                            rate,
+                        );
+                        queue_event(&events, None, ServiceEvent::FileTransferProgress(progress));
+                    },
+                );
                 match outcome {
                     Ok(report) => queue_event(
                         &events,
@@ -937,17 +1104,57 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         },
         NativeEvent::PeerConnected {
             peer_did,
+            peer_addr,
             same_account,
-            ..
+            device_type,
         } => ServiceEvent::PeerConnected {
             did: peer_did,
+            addr: peer_addr,
             same_account,
+            device_type,
         },
         NativeEvent::PeerDisconnected { peer_did } => {
             ServiceEvent::PeerDisconnected { did: peer_did }
         }
         NativeEvent::MeshSynced { peer_did } => ServiceEvent::MeshSynced { did: peer_did },
         NativeEvent::ClipboardFailed { error } => ServiceEvent::ClipboardFailed { error },
+        NativeEvent::FileTransferProgress {
+            transfer_id,
+            direction,
+            filename,
+            transferred_bytes,
+            total_bytes,
+            bytes_per_sec,
+        } => {
+            let dir = if direction == "send" {
+                mc_core::file_notification::TransferDirection::Send
+            } else {
+                mc_core::file_notification::TransferDirection::Receive
+            };
+            ServiceEvent::FileTransferProgress(mc_core::file_notification::TransferProgress::new(
+                transfer_id,
+                dir,
+                filename,
+                transferred_bytes,
+                total_bytes,
+                bytes_per_sec,
+            ))
+        }
+        NativeEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        } => ServiceEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        },
         NativeEvent::FileReceived {
             path,
             filename,
@@ -1038,6 +1245,7 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             subscribed_count,
             message,
         },
+        NativeEvent::DiagnosticLog { message } => ServiceEvent::Log(message),
         NativeEvent::EventsDropped { count } => {
             ServiceEvent::Log(format!("事件队列积压，已丢弃 {count} 条旧事件"))
         }

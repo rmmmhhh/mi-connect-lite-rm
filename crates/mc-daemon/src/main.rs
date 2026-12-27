@@ -324,8 +324,16 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
         "advertise" => {
-            let template = flag_value(args, "--from-appdata")
-                .and_then(|text| mc_proto::discovery::Advert::from_base64(&text).ok());
+            let template = match flag_value(args, "--from-appdata") {
+                Some(text) => match mc_proto::discovery::Advert::from_base64(&text) {
+                    Ok(template) => Some(template),
+                    Err(error) => {
+                        eprintln!("mcl: --from-appdata is not a valid AppData advert: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let did = match flag_did(args) {
                 Ok(did) => did,
                 Err(message) => {
@@ -531,6 +539,9 @@ fn discover(seconds: u64) -> std::io::Result<()> {
                     "          appdata={}",
                     base64::engine::general_purpose::STANDARD.encode(advert.as_bytes())
                 );
+            }
+            if let Some(error) = peer.advert_error() {
+                println!("          invalid AppData: {error}");
             }
             println!(
                 "{:>8}  {:<12} host={} port={} advert={} addrs={:?}",
@@ -2130,6 +2141,7 @@ fn receive_probe_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         clipboard,
         external_clipboard: false,
         notification_sync: false,
+        discoverable_by_everyone: true,
         identity_bundle: None,
     })
 }
@@ -2173,6 +2185,8 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let auto_accept = !args.iter().any(|arg| arg == "--no-auto-accept");
     let clipboard = !args.iter().any(|arg| arg == "--no-clipboard");
     let notification_sync = args.iter().any(|arg| arg == "--notify");
+    let discoverable_by_everyone =
+        args.iter().any(|arg| arg == "--everyone") || config.discovery.discoverable_by_everyone;
     if notification_sync && identity_bundle.is_none() {
         return Err("通知同步需要先登录小米账号并签发证书".into());
     }
@@ -2192,6 +2206,7 @@ fn native_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         clipboard,
         external_clipboard: false,
         notification_sync,
+        discoverable_by_everyone,
         identity_bundle,
     };
     if let Some(target) = connect_peer {
@@ -2377,6 +2392,8 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             touch_id_available: false,
             inbox_dir: None,
             on_file_received: None,
+            file_router: None,
+            sync_clipboard: false,
         },
         &stop,
         None,

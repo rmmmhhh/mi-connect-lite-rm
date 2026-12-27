@@ -477,10 +477,18 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 }
 
 fn infer_codec_from_annex_b(data: &[u8]) -> VideoCodec {
+    // Only a real parameter set is a safe signal. Looking at any NAL header
+    // alone misclassifies an H.264 non-IDR P slice (`0x41`, nal_ref_idc=2,
+    // type=1): `(0x41 >> 1) & 0x3f` is 32, which is HEVC's VPS type. Prefer an
+    // H.264 SPS/PPS and otherwise require an HEVC SPS (type 33), so a lone
+    // P slice cannot flip the decoder to HEVC mid-stream.
     for nalu in split_annex_b_nalus(data) {
         if let Some(&b0) = nalu.first() {
+            if matches!(b0 & 0x1f, 7 | 8) {
+                return VideoCodec::H264;
+            }
             let hevc_type = (b0 >> 1) & 0x3f;
-            if matches!(hevc_type, 32 | 33 | 34 | 19 | 20) && (b0 & 0x80) == 0 {
+            if hevc_type == 33 && (b0 & 0x80) == 0 {
                 return VideoCodec::Hevc;
             }
         }
@@ -716,5 +724,23 @@ mod tests {
             assert_eq!(audio.pts_90khz, Some(90_000));
             assert_eq!(audio.data, samples);
         }
+    }
+
+    #[test]
+    fn h264_p_slice_0x41_is_not_inferred_as_hevc() {
+        // (0x41 >> 1) & 0x3f == 32, which looks like HEVC VPS's type. A lone
+        // P slice must not flip the decoder; only an actual parameter set may.
+        assert_eq!(
+            infer_codec_from_annex_b(&[0, 0, 0, 1, 0x41, 0x9a]),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            infer_codec_from_annex_b(&[0, 0, 0, 1, 0x67, 0x42, 0, 0x1e]),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            infer_codec_from_annex_b(&[0, 0, 0, 1, 0x42, 0x01, 0x01]),
+            VideoCodec::Hevc
+        );
     }
 }

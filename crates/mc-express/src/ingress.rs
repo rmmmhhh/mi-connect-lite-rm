@@ -57,6 +57,19 @@ impl<R: Read> RecordReader<R> {
     /// Reads the next record. A clean EOF, or a connection containing only six
     /// zero bytes, returns `None`. EOF inside a record is an error.
     pub fn next_record(&mut self) -> Result<Option<Record>, IngressError> {
+        self.next_record_cancellable(|| false)
+    }
+
+    /// Reads the next record while polling `should_stop` on read timeouts.
+    ///
+    /// Preserves partial header and payload progress across `WouldBlock` and
+    /// `TimedOut` retries so a short socket read timeout never corrupts an
+    /// in-flight frame. Returns `Ok(None)` if `should_stop()` becomes `true`
+    /// while waiting for more data.
+    pub fn next_record_cancellable(
+        &mut self,
+        should_stop: impl Fn() -> bool,
+    ) -> Result<Option<Record>, IngressError> {
         let mut header = [0; HEADER_LEN];
         let mut filled = 0;
         while filled < HEADER_LEN {
@@ -73,6 +86,16 @@ impl<R: Read> RecordReader<R> {
                 }
                 Ok(read) => filled += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if should_stop() {
+                        return Ok(None);
+                    }
+                }
                 Err(source) => {
                     return Err(IngressError::Read {
                         part: "header",
@@ -89,12 +112,35 @@ impl<R: Read> RecordReader<R> {
             return Err(IngressError::RecordTooLarge(length));
         }
         let mut payload = vec![0; length];
-        self.reader
-            .read_exact(&mut payload)
-            .map_err(|source| IngressError::Read {
-                part: "payload",
-                source,
-            })?;
+        let mut received = 0;
+        while received < length {
+            match self.reader.read(&mut payload[received..]) {
+                Ok(0) => {
+                    return Err(IngressError::Read {
+                        part: "payload",
+                        source: io::ErrorKind::UnexpectedEof.into(),
+                    });
+                }
+                Ok(read) => received += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if should_stop() {
+                        return Ok(None);
+                    }
+                }
+                Err(source) => {
+                    return Err(IngressError::Read {
+                        part: "payload",
+                        source,
+                    });
+                }
+            }
+        }
         Ok(Some(Record { header, payload }))
     }
 }
@@ -131,6 +177,56 @@ mod tests {
                 Err(IngressError::Read { part: "header", .. })
             ));
         }
+    }
+
+    #[test]
+    fn cancellable_read_preserves_partial_frame_across_timeouts() {
+        struct FlakyReader<'a> {
+            chunks: &'a [Result<&'a [u8], io::ErrorKind>],
+            index: usize,
+        }
+
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(step) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                match step {
+                    Ok(bytes) => {
+                        let count = buf.len().min(bytes.len());
+                        buf[..count].copy_from_slice(&bytes[..count]);
+                        Ok(count)
+                    }
+                    Err(kind) => Err(io::Error::from(*kind)),
+                }
+            }
+        }
+
+        let steps = [
+            Ok(&[0, 0, 0, 0, 0][..]),
+            Err(io::ErrorKind::TimedOut),
+            Ok(&[0, 0, 0, 0, 4][..]),
+            Ok(&[0xde, 0xad][..]),
+            Err(io::ErrorKind::WouldBlock),
+            Ok(&[0xbe, 0xef][..]),
+        ];
+        let mut reader = RecordReader::new(FlakyReader {
+            chunks: &steps,
+            index: 0,
+        });
+        let record = reader
+            .next_record_cancellable(|| false)
+            .unwrap()
+            .expect("frame");
+        assert_eq!(record.payload, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        let stop_steps = [Ok(&[0, 0, 0][..]), Err(io::ErrorKind::TimedOut)];
+        let mut stopping = RecordReader::new(FlakyReader {
+            chunks: &stop_steps,
+            index: 0,
+        });
+        assert_eq!(stopping.next_record_cancellable(|| true).unwrap(), None);
     }
 
     #[test]

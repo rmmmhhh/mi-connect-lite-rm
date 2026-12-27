@@ -111,11 +111,29 @@ char *mc_discover_peers(uint32_t timeout_ms);
 /* FC66 service bytes without UUID. Invalid adverts return NULL, otherwise free JSON with mc_string_free. */
 char *mc_ble_parse_fc66(const uint8_t *data, size_t len);
 
-/* Peer policies/store/probe: operation = remembered, refresh, plan, load_file, save_file or probe. Free the JSON with mc_string_free. */
+/*
+ * Peer policies/store/probe: operation = remembered, refresh, plan, load_file, save_file or probe.
+ * A peer object is { did, name, ip, port, uid_hash_hex, same_account, source? } where source is
+ * "manual" (confirmed IP:port probe), "connected" (accepted a connection) or omitted/"discovery".
+ * Manual and connected endpoints outrank discovery when peers are merged or refreshed.
+ * Free the JSON with mc_string_free.
+ */
 char *mc_peer_request(const char *request);
 
 /* Clipboard retry/auto-connect policies: operation = apply or auto_connect. Free the JSON with mc_string_free. */
 char *mc_clipboard_policy_request(const char *request);
+
+/* Coalesced file-receive notification batcher: operation = push or poll. Free the JSON with mc_string_free. */
+char *mc_file_notification_request(const char *request);
+
+/* Shared notification preferences evaluation and history reducer. Free the JSON with mc_string_free. */
+char *mc_notification_center_request(const char *request);
+
+/* Selectable Lyra device identity options/set/enroll. Free the JSON with mc_string_free. */
+char *mc_device_identity_request(const char *request);
+
+/* Shared GitHub release version comparison & response evaluation. Free the JSON with mc_string_free. */
+char *mc_update_request(const char *request);
 
 /**
  * Probes a remembered `ip:port` directly via UDP/KCP `Hello` within `timeout_ms`.
@@ -181,6 +199,15 @@ bool mc_service_set_notification_sync(const McServiceHandle *handle, bool enable
 
 /** Reloads `notification-apps.json` and updates active subscriptions. Returns false if unavailable. */
 bool mc_service_reload_notification_config(const McServiceHandle *handle);
+
+/** Enables or disables interactive computer-side approval for incoming file offers. */
+bool mc_service_set_transfer_approval(const McServiceHandle *handle, bool require_approval);
+
+/** Accepts or rejects a pending `file_transfer_approval_requested` offer. */
+bool mc_service_respond_file_offer(const McServiceHandle *handle, uint64_t offer_id, bool accept);
+
+/** Adds a verified same-account peer IP (or `ip:port`) to the unicast mDNS allowlist. */
+bool mc_service_allow_peer_ip(const McServiceHandle *handle, const char *peer_ip);
 
 /**
  * Pushes locally observed UTF-8 clipboard text into the running service without
@@ -389,6 +416,15 @@ bool mc_mirror_update_trust_capability(
  * Passing NULL is a safe no-op.
  */
 void mc_mirror_stop(McMirrorHandle *handle);
+
+/** Returns the shared jitter buffer frame limit for the given sample rate. */
+uint32_t mc_mirror_audio_max_queued_frames(uint32_t sample_rate);
+
+/** Returns the shared maximum number of pending host audio submissions. */
+uint32_t mc_mirror_audio_max_submissions(void);
+
+/** Smoothly soft-limits normalized float PCM samples into (-1.0, 1.0) in place. */
+void mc_mirror_audio_soft_limit_f32(float *samples, size_t count);
 
 #ifdef __cplusplus
 }

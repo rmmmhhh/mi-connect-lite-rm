@@ -385,6 +385,45 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_appdata_is_kept_with_its_error_instead_of_vanishing() {
+        let mut raw = vec![0x02, 0x41, 0x01, 0x11, 0x22, 0x33, 0x44, 0xa1, 0xb2];
+        raw.extend_from_slice(&[0x00, 0x05, 0x19, 0x2f, 0x17, 0x0b, 0x03]);
+        raw.extend_from_slice(&[0x0a, 0x03, 0x01, 0x94, 0x59]);
+        raw.extend_from_slice(&[0x01, 0x01, 0x80]);
+        raw.extend_from_slice(&[0x02, 0x12]);
+        raw.extend_from_slice(b"Xiaomi 13 Test Box");
+        raw.extend_from_slice(&[0x25, 0x01, 0x04, 0x25, 0x01, 0x01]);
+        raw[10] = 0xff;
+        let encoded = mc_proto::discovery::encode_appdata(&raw);
+        let mut record = TxtRecord::default();
+        record.insert(TXT_KEY_APP_DATA, &encoded);
+        assert!(record.advert.is_none());
+        assert_eq!(
+            record.advert_error,
+            Some(mc_proto::discovery::AdvertError::Tlv(
+                mc_proto::discovery::TlvError::Truncated
+            ))
+        );
+        assert_ne!(record, TxtRecord::default());
+    }
+
+    #[test]
+    fn a_phone_advert_with_a_short_leading_record_parses_its_live_port_and_name() {
+        let mut raw = vec![0x02, 0x41, 0x01, 0x11, 0x22, 0x33, 0x44, 0xa1, 0xb2];
+        raw.extend_from_slice(&[0x00, 0x05, 0x19, 0x2f, 0x17, 0x0b, 0x03]);
+        raw.extend_from_slice(&[0x0a, 0x03, 0x01, 0x94, 0x59]);
+        raw.extend_from_slice(&[0x01, 0x01, 0x80]);
+        let name = "小米13手机测试";
+        raw.extend_from_slice(&[0x02, 0x14]);
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(&[0x25, 0x01, 0x04, 0x25, 0x01, 0x01]);
+        let advert = mc_proto::discovery::Advert::from_bytes(raw).expect("decodes");
+        assert_eq!(advert.link_port(), Some(37_977));
+        assert_eq!(advert.model_name(), Some(name));
+        assert_eq!(advert.as_bytes().len(), 52);
+    }
+
+    #[test]
     fn txt_records_round_trip_through_the_wire() {
         let mut message = response();
         message.add_answer(txt_record(instance_name(), &sample_txt(), RECORD_TTL));

@@ -1,36 +1,38 @@
 //! The mirror window: phone screen or standalone application window with
 //! pointer/touch/scroll/pinch, keyboard & IME + paste, bottom navigation bar,
-//! window pinning, local audio volume, display density presets, recent app
-//! picker / app relay, cross-device file drag-and-drop, and Windows Hello unlock.
+//! window pinning, local audio volume, display density presets, app relay, cross-device file drag-and-drop, and Windows Hello unlock.
+
+mod chrome;
 
 use std::cell::Cell;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, Context, Corners, Entity, EntityInputHandler, FocusHandle, Focusable,
+    App, AppContext, Bounds, Context, Corners, EntityInputHandler, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, ParentElement, Pixels,
     Render, ScrollDelta, SharedString, Size, StatefulInteractiveElement, Styled, UTF16Selection,
     Window, canvas, div, point, px, rgba, size,
 };
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
 use mc_core::mirror::{AppDisplayScale, app_viewport_for_logical_size};
-use mc_daemon::native_mirror::{
-    DragFileEntry, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp,
-};
+use mc_daemon::native_mirror::{DragFileEntry, MirrorInputCommand, MirrorStateEvent};
 use mc_mirror::input::{
     FitRect, PhonePoint, PinchTransform, android_key, escape_command, fit_rect, to_phone_point,
     touchpad_scroll_pixels, trackpad_pinch_scale, trackpad_scroll_anchor,
     wheel_swipe_path_with_density,
 };
-use mc_mirror::wire::{CommandType, DragAction, FingerCoord, ProtoFinger, TouchAction};
+use mc_mirror::wire::{
+    CommandType, DragAction, FingerCoord, MouseAction, ProtoFinger, TouchAction,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::input::{TextInput, TextInputEvent};
+use crate::ui::{self, argb};
 
 use super::{MirrorLink, MirrorSession, SubscreenSession};
 
@@ -47,9 +49,8 @@ const TICK_MS: u64 = 4;
 /// VelocityTracker's ~100ms horizon) and re-send stationary Moves every 32ms.
 const WHEEL_RELEASE_HOLD_TICKS: u32 = 32;
 const WHEEL_RELEASE_STILL_TICKS: u32 = 8;
-/// Bottom dock tray height from macOS `MirrorWindowLayout`: the only chrome
-/// inside the Windows mirror client area (the native title bar is outside it).
-const MIRROR_CHROME_H: f32 = 54.0;
+/// Height of the navigation strip, in logical pixels.
+const MIRROR_CHROME_H: f32 = 46.0;
 /// Match macOS's standalone canvas exactly (1080×720, 3:2). Device logs show
 /// Xiaohongshu itself letterboxes its UI inside that frame, so shrinking the
 /// window to 20:9 only changed the outer shape and was wrong. GPUI bounds are
@@ -93,7 +94,7 @@ struct TrackpadScrollState {
 fn fitted_mirror_content_size(
     phone_w: u32,
     phone_h: u32,
-    _current_w: f32,
+    rail_width: f32,
     current_h: f32,
     visible_w: f32,
     visible_h: f32,
@@ -108,7 +109,7 @@ fn fitted_mirror_content_size(
     }
     let phone_ratio = phone_w as f32 / phone_h.max(1) as f32;
     let aspect = phone_ratio.clamp(0.25, 4.0);
-    let max_canvas_w = (visible_w * 0.86).max(320.0);
+    let max_canvas_w = (visible_w * 0.86 - rail_width).max(320.0 - rail_width);
     let max_canvas_h = (visible_h - 2.0 * margin - MIRROR_CHROME_H).max(300.0);
     let mut canvas_h = (current_h - MIRROR_CHROME_H).clamp(300.0, max_canvas_h);
     let mut canvas_w = canvas_h * aspect;
@@ -118,15 +119,17 @@ fn fitted_mirror_content_size(
         canvas_h *= scale;
     }
     (
-        canvas_w.max(320.0).round(),
+        (canvas_w + rail_width).max(320.0).round(),
         (canvas_h + MIRROR_CHROME_H).max(540.0).round(),
     )
 }
 
+pub(crate) type ScaleChanged = Rc<dyn Fn(AppDisplayScale, &mut App)>;
+
 /// Configuration describing what kind of mirror window [`MirrorView`] displays.
 #[derive(Clone)]
 pub struct MirrorWindowConfig {
-    /// Window title (also used by Win32 `HWND_TOPMOST` pin lookup).
+    /// Window title before connection status is appended.
     pub title: String,
     /// Phone display name.
     pub peer_name: String,
@@ -134,9 +137,8 @@ pub struct MirrorWindowConfig {
     pub initial_volume: f32,
     /// Shared user-selected mouse wheel travel in phone pixels per scroll line.
     pub wheel_pixels_per_line: Arc<AtomicU32>,
-    /// Shared Settings volume (IEEE-754 bits of `0.0..=1.0`), applied live to
-    /// every open mirror window and standalone-app window.
-    pub default_volume: Arc<AtomicU32>,
+    /// Explicit saves apply to every window, even if the default is unchanged.
+    pub default_volume: Option<gpui::Entity<f32>>,
     /// Inbox directory where files dragged out from the phone are saved.
     pub inbox_dir: PathBuf,
     /// Whether this window is a standalone application / relay subscreen.
@@ -144,13 +146,11 @@ pub struct MirrorWindowConfig {
     /// Active display scale preset for standalone app windows.
     pub display_scale: AppDisplayScale,
     /// Whether Windows Hello biometric unlock is enabled in Settings.
-    pub windows_hello_enabled: bool,
+    pub windows_hello_enabled: Arc<AtomicBool>,
     /// Whether the Windows OEM HEVC Video Extension (or another HEVC MFT) is installed.
     pub hevc_available: bool,
-    /// Optional peer mirror options for querying recent apps from the toolbar.
-    pub query_options: Option<MirrorOptions>,
-    /// Optional callback invoked when the user changes display scale or default volume.
-    pub on_scale_changed: Option<Arc<dyn Fn(AppDisplayScale) + Send + Sync>>,
+    /// Updates the root panel's default scale for subsequent windows.
+    pub on_scale_changed: Option<ScaleChanged>,
     /// Optional callback to show the main mirror window (used from app-relay windows).
     pub on_show_main: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -164,15 +164,12 @@ impl Default for MirrorWindowConfig {
             wheel_pixels_per_line: Arc::new(AtomicU32::new(
                 mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             )),
-            default_volume: Arc::new(AtomicU32::new(
-                crate::settings::DEFAULT_MIRROR_VOLUME.to_bits(),
-            )),
+            default_volume: None,
             inbox_dir: crate::settings::Settings::default_inbox_dir(),
             is_app_window: false,
             display_scale: AppDisplayScale::default(),
-            windows_hello_enabled: true,
+            windows_hello_enabled: Arc::new(AtomicBool::new(true)),
             hevc_available: true,
-            query_options: None,
             on_scale_changed: None,
             on_show_main: None,
         }
@@ -184,6 +181,8 @@ impl Default for MirrorWindowConfig {
 pub enum SessionOwner {
     /// Primary phone screen mirror.
     Primary(MirrorSession),
+    #[cfg(all(test, feature = "headless-tests"))]
+    Detached,
     /// Standalone application or relay subscreen (optionally keeping a hidden primary session alive).
     Subscreen {
         /// Active subscreen session.
@@ -200,8 +199,6 @@ pub enum Phase {
     Connecting,
     /// The phone is asking the user to allow mirroring.
     AwaitingPhone,
-    /// The phone supplied a video port but no access unit has arrived yet.
-    AwaitingVideo,
     /// Pictures are arriving.
     Streaming {
         /// Video width in pixels.
@@ -222,7 +219,6 @@ impl Phase {
         match self {
             Self::Connecting => "正在连接手机…",
             Self::AwaitingPhone => "请在手机上允许投屏",
-            Self::AwaitingVideo => "正在等待投屏画面…",
             Self::Streaming { .. } => "等待画面…",
             Self::Stopped(_) => "投屏已结束",
         }
@@ -233,8 +229,7 @@ impl Phase {
     pub fn detail(&self) -> Option<String> {
         match self {
             Self::Connecting => Some("手机与电脑需在同一网络，并登录同一小米账号".to_owned()),
-            Self::AwaitingPhone => Some("如手机弹出投屏请求，请点允许".to_owned()),
-            Self::AwaitingVideo => Some("已收到手机配置，尚未收到视频帧".to_owned()),
+            Self::AwaitingPhone => Some("手机上会弹出「允许投屏」确认，点允许后开始".to_owned()),
             Self::Streaming {
                 width,
                 height,
@@ -250,10 +245,8 @@ impl Phase {
         match event {
             MirrorStateEvent::Connecting => *self = Self::Connecting,
             MirrorStateEvent::AwaitingPhoneConfirmation => *self = Self::AwaitingPhone,
-            MirrorStateEvent::Configured { mirror_port, .. } => {
-                if *mirror_port != 0 && !matches!(self, Self::Streaming { .. }) {
-                    *self = Self::AwaitingVideo;
-                } else if matches!(self, Self::Stopped(_)) {
+            MirrorStateEvent::Configured { .. } => {
+                if matches!(self, Self::Stopped(_)) {
                     *self = Self::Connecting;
                 }
             }
@@ -297,8 +290,9 @@ struct DragOutNotice {
     saved_path: PathBuf,
 }
 
-/// Asynchronous slot carrying the result of `query_recent`.
-type RecentAppsSlot = Arc<std::sync::Mutex<Option<Result<Vec<PhoneApp>, String>>>>;
+/// Owner handle and the last on-screen video rectangle in physical pixels.
+type OverlayRect = (isize, i32, i32, u32, u32);
+type Reconnect = Box<dyn Fn(&App, Size<u32>, f32) -> Option<(MirrorLink, SessionOwner)>>;
 
 /// The mirror window's root view.
 pub struct MirrorView {
@@ -307,6 +301,7 @@ pub struct MirrorView {
     link: MirrorLink,
     /// The session this window owns, if any; dropped with the window.
     owner: Option<SessionOwner>,
+    reconnect: Option<Reconnect>,
     phase: Phase,
     /// Phone video size as of the last render.
     video: Size<u32>,
@@ -360,32 +355,30 @@ pub struct MirrorView {
     trackpad_scroll_finished_early: bool,
     /// Whether the window is pinned always-on-top.
     pinned: bool,
+    rail_hidden: bool,
+    /// Keep the canvas stable until Windows delivers the asynchronous resize.
+    rail_resize_from: Option<Pixels>,
+    last_normal: Option<[f32; 4]>,
+    restored: bool,
+    local_keys: Vec<String>,
+    shown_title: String,
     /// Current local audio playback volume (`0.0` muted .. `1.0`).
-    volume: f32,
-    /// Settings volume observed on the previous ticker pass; a change there
-    /// (not a toolbar mute) is applied to this window.
-    last_settings_volume: f32,
-    /// Last non-zero volume remembered when muting.
-    unmuted_volume: f32,
+    volume: mc_mirror::audio::PlaybackVolume,
+    sound_until: Option<Instant>,
+    sound_drag: bool,
+    sound_track: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Current lock/trust state from `Duo_Screen_Trust`.
     trust: TrustUiState,
+    trust_dismissed: bool,
     /// Active outgoing PC -> phone drag-over session.
     active_drag: Option<ActiveDragIn>,
     /// Transient status banner inside the mirror window (drag status / app errors).
     notice: Option<(String, Instant)>,
     /// Most recent file dragged out from the phone, with "show in Explorer" shortcut.
     drag_out_file: Option<DragOutNotice>,
-    /// Whether the Recent Apps / Package launcher drawer is open.
-    app_picker_open: bool,
     /// A subscreen requested while the primary was still connecting or the
     /// phone was locked; opened automatically as soon as mirror is ready.
     pending_subscreen: Option<(String, String)>,
-    /// Recently used phone apps fetched via `query_recent`.
-    recent_apps: RecentAppsSlot,
-    /// Whether `query_recent` is currently loading.
-    recent_loading: bool,
-    /// Manual Android package name input inside the Recent Apps drawer.
-    package_input: Entity<TextInput>,
     /// Marked IME range (minimal stub so Windows IME commits reach `replace_text_in_range`).
     ime_marked: Option<String>,
     /// Text already committed by the WM_KEYDOWN path; consumes the duplicate
@@ -393,6 +386,14 @@ pub struct MirrorView {
     pending_text_echo: Option<String>,
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
+    /// Written by tooltip prepaint, before the root canvas is painted.
+    tooltip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    trust_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    overlay_clip: Rc<Cell<Option<super::overlay::OverlayClip>>>,
+    /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
+    last_overlay_rect: Rc<Cell<Option<OverlayRect>>>,
+    /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
+    last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,
 }
 
 impl Focusable for MirrorView {
@@ -409,66 +410,53 @@ impl MirrorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_volume = config.initial_volume.clamp(0.0, 1.0);
-        let unmuted_volume = if initial_volume > 0.01 {
-            initial_volume
-        } else {
-            0.8
-        };
-        let package_input =
-            cx.new(|cx| TextInput::new("mirror-pkg-input", "", "输入包名，如 com.tencent.mm", cx));
-        cx.subscribe(
-            &package_input,
-            |this, _input, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submitted(pkg) = event {
-                    let pkg = pkg.trim().to_owned();
-                    if !pkg.is_empty() {
-                        this.launch_subscreen(pkg.clone(), pkg, cx);
-                    }
-                }
-            },
-        )
-        .detach();
-
+        if let Some(volume) = &config.default_volume {
+            cx.observe(volume, |view, volume, cx| {
+                view.apply_volume(*volume.read(cx));
+                cx.notify();
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             let mut last_report = Instant::now();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
                     .await;
-                let _ = this.update(cx, |view, cx| {
-                    let mut dirty = view.fold_events();
-                    view.advance_wheel_release();
-                    if view.try_open_pending_subscreen(cx) {
-                        dirty = true;
-                    }
-                    let settings_volume =
-                        f32::from_bits(view.config.default_volume.load(Ordering::Relaxed));
-                    if (settings_volume - view.last_settings_volume).abs() > 0.000_1 {
-                        view.last_settings_volume = settings_volume;
-                        view.apply_volume(settings_volume);
-                        dirty = true;
-                    }
-                    if view.maybe_send_debounced_app_resize() {
-                        dirty = true;
-                    }
-                    if view
-                        .notice
-                        .as_ref()
-                        .is_some_and(|(_, exp)| Instant::now() >= *exp)
-                    {
-                        view.notice = None;
-                        dirty = true;
-                    }
-                    if view.recent_loading
-                        && view.recent_apps.lock().ok().is_some_and(|g| g.is_some())
-                    {
-                        view.recent_loading = false;
-                        dirty = true;
-                    }
-                    if dirty || view.new_frame_arrived() {
-                        cx.notify();
-                    }
-                });
+                if this
+                    .update(cx, |view, cx| {
+                        let mut dirty = view.fold_events();
+                        if !view.sound_drag
+                            && view
+                                .sound_until
+                                .is_some_and(|end| cx.background_executor().now() >= end)
+                        {
+                            view.sound_until = None;
+                            dirty = true;
+                        }
+                        view.advance_wheel_release();
+                        if view.try_open_pending_subscreen(cx) {
+                            dirty = true;
+                        }
+                        if view.maybe_send_debounced_app_resize() {
+                            dirty = true;
+                        }
+                        if view
+                            .notice
+                            .as_ref()
+                            .is_some_and(|(_, exp)| Instant::now() >= *exp)
+                        {
+                            view.notice = None;
+                            dirty = true;
+                        }
+                        if dirty || view.new_frame_arrived() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
                 if last_report.elapsed() >= Duration::from_secs(2) {
                     last_report = Instant::now();
                     if let Some(line) = super::diag::take_summary() {
@@ -484,6 +472,7 @@ impl MirrorView {
             focus_handle: cx.focus_handle(),
             link,
             owner: None,
+            reconnect: None,
             phase: Phase::Connecting,
             video: size(0, 0),
             last_auto_landscape: None,
@@ -511,21 +500,30 @@ impl MirrorView {
             trackpad_pinch: None,
             trackpad_scroll_finished_early: false,
             pinned: false,
-            volume: initial_volume,
-            last_settings_volume: initial_volume,
-            unmuted_volume,
+            rail_hidden: false,
+            rail_resize_from: None,
+            last_normal: None,
+            restored: false,
+            local_keys: Vec::new(),
+            shown_title: String::new(),
+            volume: mc_mirror::audio::PlaybackVolume::new(initial_volume),
+            sound_until: None,
+            sound_drag: false,
+            sound_track: Rc::default(),
             trust: TrustUiState::default(),
+            trust_dismissed: false,
             active_drag: None,
             notice: None,
             drag_out_file: None,
-            app_picker_open: false,
             pending_subscreen: None,
-            recent_apps: Arc::default(),
-            recent_loading: false,
-            package_input,
             ime_marked: None,
             pending_text_echo: None,
             hevc_warning_dismissed: false,
+            tooltip_bounds: Rc::default(),
+            trust_bounds: Rc::default(),
+            overlay_clip: Rc::default(),
+            last_overlay_rect: Rc::new(Cell::new(None)),
+            last_overlay_visible: Rc::new(Cell::new(None)),
         }
     }
 
@@ -541,6 +539,10 @@ impl MirrorView {
         let landscape = self.video.width > self.video.height;
         let first = self.last_auto_landscape.is_none();
         let previous = self.last_auto_landscape.replace(landscape);
+        if first && self.restored {
+            self.restored = false;
+            return;
+        }
         if !first && previous == Some(landscape) {
             return;
         }
@@ -556,6 +558,7 @@ impl MirrorView {
             self.portrait_content_size.take()
         };
         let phone = self.video;
+        let rail = if self.rail_hidden { 0. } else { chrome::RAIL };
         window.defer(cx, move |window, cx| {
             let Some(display) = window.display(cx) else {
                 return;
@@ -565,25 +568,99 @@ impl MirrorView {
             let (content_w, content_h) = fitted_mirror_content_size(
                 phone.width,
                 phone.height,
-                f32::from(current.width),
+                rail,
                 f32::from(current.height),
                 f32::from(visible.size.width),
                 f32::from(visible.size.height),
                 restore,
             );
-            crate::tray::fit_own_window_content(window, content_w, content_h);
+            crate::tray::fit_own_window_content(window, content_w, content_h, true);
         });
+    }
+
+    /// Keep window changes in memory and persist once, outside the frame loop.
+    pub(crate) fn remember_layout(
+        &mut self,
+        layout: crate::settings::MirrorLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        save: impl FnOnce(crate::settings::MirrorLayout, &mut App) + 'static,
+    ) {
+        self.rail_hidden = layout.rail_hidden;
+        self.restored = layout.bounds.is_some();
+        self.last_normal = layout.bounds;
+        cx.observe_window_bounds(window, |view, w, _| {
+            if !w.is_fullscreen() && !w.is_maximized() {
+                let b = w.bounds();
+                if b.size.width >= px(320.)
+                    && b.size.height >= px(540.)
+                    && b.origin.x > px(-30000.)
+                    && b.origin.y > px(-30000.)
+                {
+                    view.last_normal = Some([
+                        b.origin.x.into(),
+                        b.origin.y.into(),
+                        b.size.width.into(),
+                        b.size.height.into(),
+                    ]);
+                }
+            }
+        })
+        .detach();
+        cx.on_release(move |view, app| {
+            let layout = crate::settings::MirrorLayout {
+                bounds: view.last_normal,
+                rail_hidden: view.rail_hidden,
+                last_volume: Some(view.volume.gain()),
+            };
+            app.defer(move |app| save(layout, app));
+        })
+        .detach();
     }
 
     /// Builds the view around a live primary mirror session it owns.
     pub fn with_session(
         session: MirrorSession,
         config: MirrorWindowConfig,
+        options: impl Fn(&App) -> Option<mc_daemon::native_mirror::MirrorOptions> + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new_with_config(session.link(), config, cx);
         view.owner = Some(SessionOwner::Primary(session));
+        view.reconnect = Some(Box::new(move |app, fit, volume| {
+            let session = MirrorSession::start(options(app)?, fit, volume);
+            Some((session.link(), SessionOwner::Primary(session)))
+        }));
         view
+    }
+
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Stopped(_)) {
+            return;
+        }
+        let Some(start) = &self.reconnect else { return };
+        let Some((link, owner)) = start(cx, self.decoder_fit.get(), self.volume.gain()) else {
+            self.phase = Phase::Stopped("暂时无法连接，请确认手机在线后重试".to_owned());
+            cx.notify();
+            return;
+        };
+        // The popup belongs to the window. Only the new decoder may present to it.
+        let hwnd = self.link.overlay_hwnd.swap(0, Ordering::Relaxed);
+        self.owner = Some(owner);
+        link.overlay_hwnd.store(hwnd, Ordering::Relaxed);
+        self.link = link;
+        self.phase = Phase::Connecting;
+        self.video = size(0, 0);
+        self.painted_seq.set(0);
+        self.trust = TrustUiState::default();
+        self.trust_dismissed = false;
+        self.pressed = false;
+        self.wheel_release = None;
+        self.trackpad_scroll = None;
+        self.trackpad_pinch = None;
+        self.active_drag = None;
+        self.notice = None;
+        cx.notify();
     }
 
     /// Builds the view around a standalone application or app-relay subscreen.
@@ -627,6 +704,9 @@ impl MirrorView {
                     message,
                     ..
                 } => {
+                    if !locked {
+                        self.trust_dismissed = false;
+                    }
                     self.trust = TrustUiState {
                         locked: *locked,
                         bound: *bound,
@@ -644,7 +724,7 @@ impl MirrorView {
                         *request_id,
                         operation,
                         payload_hex,
-                        self.config.windows_hello_enabled,
+                        Arc::clone(&self.config.windows_hello_enabled),
                         Arc::clone(&self.link.send),
                     );
                 }
@@ -715,6 +795,106 @@ impl MirrorView {
         }
     }
 
+    // The card is a sibling of the phone input area, so clicks stay local.
+    fn unlock_card(&self, p: &ui::Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let enabled = self.config.windows_hello_enabled.load(Ordering::Relaxed);
+        let busy = self.trust.authenticating;
+        let bound = self.trust.bound;
+        let detail = if !enabled {
+            "请在手机上解锁。可在设置中启用 Windows Hello。"
+        } else if busy && bound {
+            "请完成 Windows Hello 验证…"
+        } else if busy {
+            "请在手机上确认绑定…"
+        } else if !self.trust.message.is_empty() {
+            &self.trust.message
+        } else {
+            "可直接在手机上解锁"
+        };
+        let mut card = div()
+            .debug_selector(|| "mirror-trust-card".into())
+            .w_full()
+            .flex_shrink_0()
+            .p(px(10.))
+            .bg(argb(p.bg))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui::icon(ui::Icon::Phone, 20., p.accent_text, false))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(argb(p.text))
+                            .child(if bound || !enabled {
+                                "手机已锁定"
+                            } else {
+                                "设置跨设备解锁"
+                            }),
+                    )
+                    .child(ui::icon_button(
+                        "mirror-trust-dismiss".into(),
+                        ui::Icon::Dismiss,
+                        14.,
+                        28.,
+                        p.text_secondary,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.trust_dismissed = true;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(argb(p.text_secondary))
+                    .child(detail.to_owned()),
+            );
+        if enabled && !busy {
+            card = card.child(div().flex().justify_end().child(ui::button(
+                "mirror-trust-action",
+                if bound {
+                    "Windows Hello 解锁"
+                } else {
+                    "绑定 Windows Hello"
+                },
+                ui::ButtonVariant::Accent,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    if !this.trust.locked
+                        || this.trust.authenticating
+                        || !this.config.windows_hello_enabled.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    this.send(if this.trust.bound {
+                        MirrorInputCommand::TrustUnlock { unlock_ui: true }
+                    } else {
+                        MirrorInputCommand::TrustBind { unlock_ui: true }
+                    });
+                    this.trust.authenticating = true;
+                    cx.notify();
+                }),
+            )));
+        }
+        let slot = self.trust_bounds.clone();
+        div()
+            .absolute()
+            .top(px(0.))
+            .w_full()
+            .occlude()
+            .on_children_prepainted(move |bounds, _, _| slot.set(bounds.first().copied()))
+            .child(card)
+            .into_any_element()
+    }
+
     fn set_notice(&mut self, msg: String) {
         self.notice = Some((msg, Instant::now() + Duration::from_secs(5)));
     }
@@ -756,7 +936,9 @@ impl MirrorView {
     }
 
     fn send(&self, command: MirrorInputCommand) {
-        (self.link.send)(command);
+        if !matches!(self.phase, Phase::Stopped(_)) {
+            (self.link.send)(command);
+        }
     }
 
     /// Maps raw wheel lines to a touch drag that Android WebViews accept, but
@@ -889,51 +1071,33 @@ impl MirrorView {
         });
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        self.pinned = !self.pinned;
-        let _ = crate::tray::set_window_topmost_by_title(&self.config.title, self.pinned);
+    fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if crate::tray::pin_mirror_window(window, !self.pinned) {
+            self.pinned = !self.pinned;
+        } else {
+            self.set_notice("未能更改置顶状态，请重试".to_owned());
+        }
         cx.notify();
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        let next = if self.volume > 0.01 {
-            self.unmuted_volume = self.volume;
-            0.0
-        } else {
-            self.unmuted_volume.clamp(0.2, 1.0)
-        };
-        self.apply_volume(next);
-        cx.notify();
-    }
-
-    /// Changes the local playback volume for this window and its audio worker.
-    fn apply_volume(&mut self, volume: f32) {
-        let volume = volume.clamp(0.0, 1.0);
-        self.volume = volume;
-        if volume > 0.01 {
-            self.unmuted_volume = volume;
+        self.volume.toggle_mute();
+        (self.link.set_volume)(self.volume.gain());
+        if self.sound_until.is_some() {
+            self.show_volume(cx);
         }
-        (self.link.set_volume)(volume);
+        cx.notify();
     }
 
-    fn cycle_volume(&mut self, cx: &mut Context<Self>) {
-        let next = if self.volume < 0.01 {
-            0.35
-        } else if self.volume < 0.5 {
-            0.70
-        } else if self.volume < 0.9 {
-            1.0
-        } else {
-            0.0
-        };
-        self.apply_volume(next);
-        cx.notify();
+    fn apply_volume(&mut self, volume: f32) {
+        self.volume.set(volume);
+        (self.link.set_volume)(self.volume.gain());
     }
 
     fn apply_display_scale(&mut self, scale: AppDisplayScale, cx: &mut Context<Self>) {
         self.config.display_scale = scale;
         if let Some(cb) = &self.config.on_scale_changed {
-            cb(scale);
+            cb(scale, cx);
         }
         if self.config.is_app_window {
             let canvas_sz = self.canvas.get().map_or(
@@ -1131,14 +1295,6 @@ impl MirrorView {
         false
     }
 
-    /// Opens the recent-apps drawer if it is not showing yet. Called by the
-    /// device-card「独立应用」entry after raising or creating the mirror window.
-    pub fn open_app_picker(&mut self, cx: &mut Context<Self>) {
-        if !self.app_picker_open {
-            self.toggle_app_picker(cx);
-        }
-    }
-
     /// Runs an app or relay request from an existing primary mirror window.
     /// It is deferred until the phone is streaming and unlocked.
     pub(crate) fn request_subscreen(
@@ -1148,31 +1304,6 @@ impl MirrorView {
         cx: &mut Context<Self>,
     ) {
         self.launch_subscreen(package, label, cx);
-    }
-
-    fn toggle_app_picker(&mut self, cx: &mut Context<Self>) {
-        self.app_picker_open = !self.app_picker_open;
-        if self.app_picker_open
-            && !self.recent_loading
-            && let Some(opts) = self.config.query_options.clone()
-        {
-            self.recent_loading = true;
-            if let Ok(mut slot) = self.recent_apps.lock() {
-                *slot = None;
-            }
-            let slot = Arc::clone(&self.recent_apps);
-            std::thread::Builder::new()
-                .name("mcl-query-recent".to_owned())
-                .spawn(move || {
-                    let result = mc_daemon::native_mirror::query_recent(&opts)
-                        .map_err(|err| err.to_string());
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(result);
-                    }
-                })
-                .ok();
-        }
-        cx.notify();
     }
 
     /// Whether the primary is streaming and the phone keyguard is cleared, so
@@ -1199,7 +1330,6 @@ impl MirrorView {
     fn launch_subscreen(&mut self, package: String, label: String, cx: &mut Context<Self>) {
         if !self.app_launch_ready() {
             let waiting_for_unlock = self.trust.locked || self.trust.authenticating;
-            self.app_picker_open = false;
             self.pending_subscreen = Some((package, label));
             self.set_notice(if waiting_for_unlock {
                 "手机已锁屏，请先完成跨端解锁或解锁手机，解锁后会自动打开应用".to_owned()
@@ -1227,23 +1357,21 @@ impl MirrorView {
         };
         let win_w = APP_WINDOW_WIDTH;
         let win_h = APP_WINDOW_HEIGHT;
-        let volume = self.volume;
+        let volume = self.volume.gain();
         let sub_config = MirrorWindowConfig {
             title: title.clone(),
             peer_name: self.config.peer_name.clone(),
             initial_volume: volume,
             wheel_pixels_per_line: Arc::clone(&self.config.wheel_pixels_per_line),
-            default_volume: Arc::clone(&self.config.default_volume),
+            default_volume: self.config.default_volume.clone(),
             inbox_dir: self.config.inbox_dir.clone(),
             is_app_window: true,
             display_scale: scale,
-            windows_hello_enabled: self.config.windows_hello_enabled,
+            windows_hello_enabled: Arc::clone(&self.config.windows_hello_enabled),
             hevc_available: self.config.hevc_available,
-            query_options: None,
             on_scale_changed: self.config.on_scale_changed.clone(),
             on_show_main: self.config.on_show_main.clone(),
         };
-        self.app_picker_open = false;
         match opener(
             package,
             viewport,
@@ -1568,11 +1696,73 @@ impl MirrorView {
         self.send(frame(TouchAction::Up as u32, span_end));
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        // When the manual package input inside the app picker has focus, let it own keystrokes.
-        if self.app_picker_open {
-            return;
+    fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut viewport = window.viewport_size();
+        let rail = px(chrome::RAIL);
+        self.rail_hidden = !self.rail_hidden;
+        self.sound_until = None;
+        self.sound_drag = false;
+        let already_fits =
+            !self.rail_hidden && self.rail_resize_from.take() == Some(viewport.width);
+        let can_grow = self.rail_hidden
+            || window.display(cx).is_none_or(|display| {
+                viewport.width + rail + px(16.) <= display.visible_bounds().size.width
+            });
+        if !already_fits && !window.is_maximized() && can_grow {
+            self.rail_resize_from = Some(viewport.width);
+            let delta = if self.rail_hidden { -rail } else { rail };
+            if viewport.width + delta >= px(320.) {
+                viewport.width += delta;
+                if self.rail_hidden
+                    || !crate::tray::fit_own_window_content(
+                        window,
+                        viewport.width.into(),
+                        viewport.height.into(),
+                        false,
+                    )
+                {
+                    window.resize(viewport);
+                }
+                if let Some((width, _)) = &mut self.portrait_content_size {
+                    *width += f32::from(delta);
+                }
+            }
         }
+        cx.notify();
+    }
+
+    fn local_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke.key;
+        if event.is_held && self.local_keys.contains(key) {
+            return true;
+        }
+        let m = event.keystroke.modifiers;
+        if m.alt || m.platform || m.shift {
+            return false;
+        }
+        match (key.as_str(), m.control) {
+            ("escape", false) if self.sound_until.is_some() => {
+                self.sound_until = None;
+                self.sound_drag = false;
+            }
+            ("m", true) => self.toggle_mute(cx),
+            ("t", true) => self.toggle_pin(window, cx),
+            ("b", true) if !self.config.is_app_window => self.toggle_rail(window, cx),
+            _ => return false,
+        }
+        if !self.local_keys.contains(key) {
+            self.local_keys.push(key.clone());
+        }
+        cx.notify();
+        true
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         self.pending_text_echo = None;
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -1663,9 +1853,6 @@ impl MirrorView {
     }
 
     fn handle_key_up(&mut self, event: &KeyUpEvent) {
-        if self.app_picker_open {
-            return;
-        }
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
@@ -1862,14 +2049,12 @@ impl EntityInputHandler for MirrorView {
         {
             return;
         }
-        if !self.app_picker_open {
-            self.send(MirrorInputCommand::Key {
-                code: 0,
-                meta: 0,
-                down: true,
-                text: clean,
-            });
-        }
+        self.send(MirrorInputCommand::Key {
+            code: 0,
+            meta: 0,
+            down: true,
+            text: clean,
+        });
     }
 
     fn replace_and_mark_text_in_range(
@@ -1929,8 +2114,8 @@ fn tool_btn(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let bg: u32 = if active { 0xFF2563DB } else { 0xFF29354A };
-    let hover: u32 = if active { 0xFF3775ED } else { 0xFF384865 };
+    let bg: u32 = if active { 0xFF0078D4 } else { 0xFF282828 };
+    let hover: u32 = if active { 0xFF1A86D9 } else { 0xFF383838 };
     let id = id.into();
     let debug_id = id.clone();
     div()
@@ -1938,7 +2123,7 @@ fn tool_btn(
         .debug_selector(move || debug_id.into())
         .px(px(8.))
         .h(px(24.))
-        .rounded(px(7.))
+        .rounded(px(4.))
         .bg(rgba(bg.rotate_left(8)))
         .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
         .flex()
@@ -1952,58 +2137,31 @@ fn tool_btn(
         .into_any_element()
 }
 
-/// One equal-width control inside the bottom dock, modelled after the macOS
-/// client's glass `.fillEqually` toolbar: a 32px pill in a 38px rounded tray.
-fn dock_btn(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    // GPUI colours are 0xRRGGBBAA. Keep this dock low-saturation and close to
-    // macOS graphite glass: barely-there neutral pills, white-on-hover, and a
-    // restrained blue tint (not a saturated fill) only for a toggled-on control.
-    const REST: u32 = 0xFFFFFF0A;
-    const HOVER: u32 = 0xFFFFFF1F;
-    const ACTIVE: u32 = 0x5B8DEF2E;
-    const ACTIVE_HOVER: u32 = 0x5B8DEF47;
-    let (bg, hover) = if active {
-        (ACTIVE, ACTIVE_HOVER)
-    } else {
-        (REST, HOVER)
-    };
-    let label_colour = if active {
-        0xE3EEFFFF_u32
-    } else {
-        0xF3F4F6FF_u32
-    };
-    let id = id.into();
-    let debug_id = id.clone();
-    div()
-        .id(id)
-        .debug_selector(move || debug_id.into())
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(32.))
-        .rounded(px(9.))
-        .bg(rgba(bg))
-        .hover(move |s| s.bg(rgba(hover)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgba(label_colour))
-        .on_click(on_click)
-        .child(label.into())
-        .into_any_element()
-}
-
 impl Render for MirrorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         self.fold_events();
-        self.maybe_fit_phone_orientation(_window, cx);
+        let width = _window.viewport_size().width;
+        if self.rail_resize_from != Some(width) {
+            self.rail_resize_from = None;
+        }
+        let pending = self.rail_resize_from.is_some();
+        let show_rail = !self.config.is_app_window && !self.rail_hidden && !pending;
+        let limit_width = self.rail_hidden && (pending || _window.is_maximized());
+        let fixed = _window.is_maximized() || width < px(320. + chrome::RAIL);
+        if !_window.is_maximized() {
+            self.maybe_fit_phone_orientation(_window, cx);
+        }
+        let status = match self.phase {
+            Phase::Connecting => "正在连接",
+            Phase::AwaitingPhone => "等待手机确认",
+            Phase::Streaming { .. } if self.trust.locked => "手机已锁定",
+            Phase::Streaming { .. } => "已连接",
+            Phase::Stopped(_) => "已断开",
+        };
+        if self.shown_title != status {
+            _window.set_window_title(&format!("{}  ·  {status}", self.config.title));
+            self.shown_title = status.to_owned();
+        }
         let frame = self
             .link
             .frame
@@ -2011,7 +2169,8 @@ impl Render for MirrorView {
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         let has_frame = frame.is_some();
-        let frame_external = frame.as_ref().is_some_and(|frame| frame.image.is_none());
+        let stopped = matches!(self.phase, Phase::Stopped(_));
+        let frame_external = !stopped && frame.as_ref().is_some_and(|frame| frame.image.is_none());
         let video = self.video;
         let fit_cell = Rc::clone(&self.fit);
         let paint_fit_cell = Rc::clone(&self.fit);
@@ -2021,13 +2180,24 @@ impl Render for MirrorView {
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
         let link = self.link.clone();
+        let last_overlay_rect = Rc::clone(&self.last_overlay_rect);
+        let last_overlay_visible = Rc::clone(&self.last_overlay_visible);
         let is_app_window = self.config.is_app_window;
         let prev_size = fitted_for.get();
         let resize_flag = Rc::new(Cell::new(false));
         let resize_flag_prepaint = Rc::clone(&resize_flag);
 
+        let clear_hint = self.tooltip_bounds.clone();
+        let clear_card = self.trust_bounds.clone();
+        let card = self.trust_bounds.clone();
+        let hint = self.tooltip_bounds.clone();
+        let clip = self.overlay_clip.clone();
+        let popup = self.last_overlay_rect.clone();
         let picture = canvas(
             move |bounds, window, _cx| {
+                // The root prepaints before GPUI lays out the current frame's tooltip.
+                clear_hint.set(None);
+                clear_card.set(None);
                 let view_w = f32::from(bounds.size.width);
                 let view_h = f32::from(bounds.size.height);
                 fit_cell.set(fit_rect(view_w, view_h, video.width, video.height));
@@ -2099,13 +2269,25 @@ impl Render for MirrorView {
                                         as i32;
                                 let width = (fit.w * scale).round().max(1.0) as u32;
                                 let height = (fit.h * scale).round().max(1.0) as u32;
-                                super::overlay::place_overlay_window(hwnd, x, y, width, height);
-                                super::overlay::set_overlay_visible(hwnd, frame_external);
+                                let next_rect = (hwnd, x, y, width, height);
+                                if last_overlay_rect.get() != Some(next_rect) {
+                                    super::overlay::place_overlay_window(hwnd, x, y, width, height);
+                                    last_overlay_rect.set(Some(next_rect));
+                                }
+                                let next_visible = (hwnd, frame_external);
+                                if last_overlay_visible.get() != Some(next_visible) {
+                                    super::overlay::set_overlay_visible(hwnd, frame_external);
+                                    last_overlay_visible.set(Some(next_visible));
+                                }
                             }
                         }
                     }
                 } else if overlay_hwnd != 0 {
-                    super::overlay::set_overlay_visible(overlay_hwnd, false);
+                    let next_visible = (overlay_hwnd, false);
+                    if last_overlay_visible.get() != Some(next_visible) {
+                        super::overlay::set_overlay_visible(overlay_hwnd, false);
+                        last_overlay_visible.set(Some(next_visible));
+                    }
                 }
                 video
             },
@@ -2121,6 +2303,21 @@ impl Render for MirrorView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
+                // Show GPUI controls through the separate D3D11 popup.
+                if let Some((hwnd, ..)) = popup.get() {
+                    let next = if frame_external {
+                        super::overlay::OverlayClip::new(
+                            target,
+                            [card.get(), hint.get()],
+                            window.scale_factor(),
+                        )
+                    } else {
+                        None
+                    };
+                    if clip.get() != next && super::overlay::apply_clip(hwnd, next) {
+                        clip.set(next);
+                    }
+                }
                 painted_seq.set(frame.seq);
                 super::diag::record_paint(frame.seq);
                 if let Some(image) = frame.image {
@@ -2154,6 +2351,7 @@ impl Render for MirrorView {
             }
         }
 
+        let p = ui::palette(_window.appearance());
         let overlay: Option<gpui::AnyElement> = if self.shows_overlay(has_frame) {
             let phase = self.phase.clone();
             let title = match &phase {
@@ -2191,9 +2389,19 @@ impl Render for MirrorView {
                     }),
                 )));
             }
+            if stopped && self.reconnect.is_some() {
+                column = column.child(div().pt(px(8.)).child(ui::button(
+                    "mirror-reconnect",
+                    "重新连接",
+                    ui::ButtonVariant::Accent,
+                    p,
+                    cx.listener(|this, _, _, cx| this.reconnect(cx)),
+                )));
+            }
             Some(
                 div()
                     .debug_selector(|| "mirror-overlay".into())
+                    .when(stopped, |layer| layer.bg(rgba(0x101010FF)))
                     .absolute()
                     .top(px(0.))
                     .left(px(0.))
@@ -2259,297 +2467,10 @@ impl Render for MirrorView {
                     .into_any_element()
             });
 
-        // Trust / Windows Hello unlock bar shown when the phone reports keyguard locked.
-        let trust_bar: Option<gpui::AnyElement> = self.trust.locked.then(|| {
-            let label = if self.trust.authenticating {
-                "正在验证 Windows Hello…".to_owned()
-            } else if !self.trust.message.is_empty() {
-                self.trust.message.clone()
-            } else {
-                "手机当前处于锁屏状态".to_owned()
-            };
-            let bound = self.trust.bound;
-            div()
-                .w_full()
-                .px(px(10.))
-                .py(px(6.))
-                .bg(rgba(0x2B2418FF))
-                .border_b_1()
-                .border_color(rgba(0x524222FF))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgba(0xFFE5A3FF))
-                        .child(label),
-                )
-                .child(tool_btn(
-                    "mirror-trust-action",
-                    if bound {
-                        "Windows Hello 解锁"
-                    } else {
-                        "绑定跨端解锁"
-                    },
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        if bound {
-                            this.send(MirrorInputCommand::TrustUnlock { unlock_ui: true });
-                        } else {
-                            this.send(MirrorInputCommand::TrustBind { unlock_ui: true });
-                        }
-                        this.trust.authenticating = true;
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element()
-        });
-
-        // Recent Apps / Package Name launcher panel overlay.
-        let app_picker_overlay: Option<gpui::AnyElement> = self.app_picker_open.then(|| {
-            let mut items: Vec<gpui::AnyElement> = Vec::new();
-            items.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(0xFFFFFFFF))
-                            .child("打开手机独立应用窗口"),
-                    )
-                    .child(tool_btn(
-                        "picker-close",
-                        "关闭",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.app_picker_open = false;
-                            cx.notify();
-                        }),
-                    ))
-                    .into_any_element(),
-            );
-            items.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().child(self.package_input.clone()))
-                    .child(tool_btn(
-                        "picker-open-pkg",
-                        "打开",
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            let pkg = this.package_input.read(cx).text().trim().to_owned();
-                            if !pkg.is_empty() {
-                                this.launch_subscreen(pkg.clone(), pkg, cx);
-                            }
-                        }),
-                    ))
-                    .child(tool_btn(
-                        "picker-relay",
-                        "应用接力",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.launch_subscreen(String::new(), String::new(), cx);
-                        }),
-                    ))
-                    .into_any_element(),
-            );
-            if self.recent_loading {
-                items.push(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgba(0xAAAAAAFF))
-                        .child("正在拉取手机最近应用…")
-                        .into_any_element(),
-                );
-            } else if let Ok(guard) = self.recent_apps.lock()
-                && let Some(result) = guard.as_ref()
-            {
-                match result {
-                    Ok(apps) if !apps.is_empty() => {
-                        let buttons: Vec<gpui::AnyElement> = apps
-                            .iter()
-                            .take(12)
-                            .enumerate()
-                            .map(|(idx, app)| {
-                                let pkg = app.package.clone();
-                                let label = if app.name.is_empty() {
-                                    app.package.clone()
-                                } else {
-                                    app.name.clone()
-                                };
-                                let btn_label = label.clone();
-                                tool_btn(
-                                    SharedString::from(format!("recent-app-{idx}")),
-                                    btn_label,
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.launch_subscreen(pkg.clone(), label.clone(), cx);
-                                    }),
-                                )
-                            })
-                            .collect();
-                        items.push(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(buttons)
-                                .into_any_element(),
-                        );
-                    }
-                    Ok(_) => {
-                        items.push(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgba(0xAAAAAAFF))
-                                .child("未拉取到最近应用，请直接输入包名或点「应用接力」")
-                                .into_any_element(),
-                        );
-                    }
-                    Err(err) => {
-                        items.push(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgba(0xFF99A4FF))
-                                .child(format!("拉取最近应用失败：{err}"))
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-            div()
-                .absolute()
-                .top(px(8.))
-                .left(px(12.))
-                .right(px(12.))
-                .p(px(12.))
-                .rounded(px(8.))
-                .bg(rgba(0x202938F5))
-                .border_1()
-                .border_color(rgba(0x384865FF))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .children(items)
-                .into_any_element()
-        });
-
-        // macOS-style bottom dock. There is no top toolbar: Android navigation,
-        // local audio, density and pin controls all live in one glass tray
-        // anchored to the bottom edge. The primary screen keeps Back/Home/
-        // Recents; standalone app windows use the macOS app-window set (Back,
-        // density, audio, pin, optional show-main).
-        let mut dock_items: Vec<gpui::AnyElement> = Vec::new();
-        dock_items.push(dock_btn(
-            "mirror-nav-back",
-            "◁ 返回",
-            false,
-            cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Back)),
-        ));
-        if !self.config.is_app_window {
-            dock_items.push(dock_btn(
-                "mirror-nav-home",
-                "○ 主页",
-                false,
-                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Home)),
-            ));
-            dock_items.push(dock_btn(
-                "mirror-nav-menu",
-                "□ 多任务",
-                false,
-                cx.listener(|this, _, _, _| this.send_nav_button(CommandType::Menu)),
-            ));
-        }
-        if self.config.is_app_window {
-            let next_scale = match self.config.display_scale {
-                AppDisplayScale::Native => AppDisplayScale::Tablet,
-                AppDisplayScale::Tablet => AppDisplayScale::Compact,
-                AppDisplayScale::Compact => AppDisplayScale::HighRes,
-                AppDisplayScale::HighRes => AppDisplayScale::Native,
-            };
-            dock_items.push(dock_btn(
-                "mirror-density",
-                format!("密度 {}", scale_label(self.config.display_scale)),
-                false,
-                cx.listener(move |this, _, _, cx| this.apply_display_scale(next_scale, cx)),
-            ));
-        }
-        let vol_label = if self.volume <= 0.01 {
-            "已静音".to_owned()
-        } else {
-            format!(
-                "音量 {}%",
-                crate::settings::mirror_volume_percent(self.volume)
-            )
-        };
-        dock_items.push(dock_btn(
-            "mirror-vol-toggle",
-            vol_label,
-            false,
-            cx.listener(|this, _, _, cx| this.cycle_volume(cx)),
-        ));
-        dock_items.push(dock_btn(
-            "mirror-mute-btn",
-            if self.volume > 0.01 {
-                "静音"
-            } else {
-                "开声"
-            },
-            false,
-            cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
-        ));
-        if self.config.is_app_window
-            && let Some(show_main) = self.config.on_show_main.clone()
-        {
-            dock_items.push(dock_btn(
-                "mirror-show-main",
-                "查看投屏",
-                false,
-                cx.listener(move |_this, _, _, _cx| show_main()),
-            ));
-        }
-        dock_items.push(dock_btn(
-            "mirror-pin",
-            if self.pinned { "已置顶" } else { "置顶" },
-            self.pinned,
-            cx.listener(|this, _, _, cx| this.toggle_pin(cx)),
-        ));
-
-        let dock_bar = div()
-            .debug_selector(|| "mirror-dock".into())
-            .w_full()
-            .h(px(MIRROR_CHROME_H))
-            .flex_shrink_0()
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .debug_selector(|| "mirror-nav-bar".into())
-                    .w_full()
-                    .h(px(38.))
-                    .rounded(px(12.))
-                    .bg(rgba(0x202938F5))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF1F))
-                    .px(px(4.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .children(dock_items),
-            );
+        let trust_bar = (self.trust.locked
+            && !self.trust_dismissed
+            && !matches!(self.phase, Phase::Stopped(_)))
+        .then(|| self.unlock_card(p, cx));
 
         let drag_out_bar: Option<gpui::AnyElement> = self.drag_out_file.as_ref().map(|item| {
             let path = item.saved_path.clone();
@@ -2613,23 +2534,32 @@ impl Render for MirrorView {
         let screen_area = div()
             .id("mirror-screen")
             .relative()
+            // Centre only the video in a fixed window. Keep the dock anchored.
+            .when(limit_width && fixed, |screen| {
+                screen.left(px(chrome::RAIL / 2.))
+            })
             .flex_1()
             .min_h(px(0.))
             .w_full()
+            .bg(rgba(0x101010FF))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !window.is_window_active() {
+                        window.activate_window();
+                    }
                     window.focus(&this.focus_handle, cx);
                     this.cancel_trackpad_scroll();
                     this.cancel_trackpad_pinch();
                     this.cancel_wheel_release();
                     if let Some((x, y)) = this.phone_point(event.position) {
                         this.pressed = true;
-                        this.send(MirrorInputCommand::Touch {
-                            action: TouchAction::Down,
+                        this.send(MirrorInputCommand::Mouse {
+                            action: MouseAction::LeftDown,
                             x,
                             y,
+                            scroll_delta: 0,
                         });
                     }
                 }),
@@ -2646,10 +2576,11 @@ impl Render for MirrorView {
                     if this.pressed {
                         this.pressed = false;
                         if let Some((x, y)) = this.phone_point(event.position) {
-                            this.send(MirrorInputCommand::Touch {
-                                action: TouchAction::Up,
+                            this.send(MirrorInputCommand::Mouse {
+                                action: MouseAction::LeftUp,
                                 x,
                                 y,
+                                scroll_delta: 0,
                             });
                         }
                     }
@@ -2660,10 +2591,11 @@ impl Render for MirrorView {
                     if this.pressed
                         && let Some((x, y)) = this.phone_point(event.position)
                     {
-                        this.send(MirrorInputCommand::Touch {
-                            action: TouchAction::Move,
+                        this.send(MirrorInputCommand::Mouse {
+                            action: MouseAction::Move,
                             x,
                             y,
+                            scroll_delta: 0,
                         });
                     }
                 }),
@@ -2723,8 +2655,7 @@ impl Render for MirrorView {
                 }),
             )
             .child(picture.w_full().h_full())
-            .children(overlay)
-            .children(app_picker_overlay);
+            .children(overlay);
 
         let ime_focus = self.focus_handle.clone();
         let ime_view = cx.entity();
@@ -2752,19 +2683,50 @@ impl Render for MirrorView {
             .flex()
             .flex_col()
             .bg(rgba(0x101010FF))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.handle_key_down(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.local_key(event, window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    this.handle_key_down(event, cx);
+                }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, _cx| {
-                this.handle_key_up(event);
+                if let Some(index) = this
+                    .local_keys
+                    .iter()
+                    .position(|key| *key == event.keystroke.key)
+                {
+                    this.local_keys.swap_remove(index);
+                } else {
+                    this.handle_key_up(event);
+                }
             }))
             .child(ime_sink)
             .children(hevc_bar)
-            .children(trust_bar)
             .children(notice_bar)
             .children(drag_out_bar)
-            .child(screen_area)
-            .child(dock_bar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(
+                        div()
+                            .when(limit_width, |column| column.max_w(width - px(chrome::RAIL)))
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .relative()
+                            .child(screen_area)
+                            .child(self.dock(p, cx))
+                            .children(trust_bar),
+                    )
+                    .children(show_rail.then(|| self.rail(p, cx))),
+            )
     }
 }
 
@@ -2777,7 +2739,7 @@ mod tests {
     use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
     use image::{Frame as ImageFrame, Rgba, RgbaImage};
     use mc_daemon::native_mirror::{MirrorInputCommand, MirrorStateEvent};
-    use mc_mirror::wire::{CommandType, TouchAction};
+    use mc_mirror::wire::{CommandType, MouseAction, TouchAction};
     use std::sync::Mutex;
 
     /// The drawn view with its recording link.
@@ -2795,7 +2757,8 @@ mod tests {
         fn new() -> Self {
             Self::with_config(
                 MirrorWindowConfig::default(),
-                gpui::size(px(420.), px(950.)),
+                // Keep the 420 × 896 input reference canvas independent of window chrome.
+                gpui::size(px(420. + chrome::RAIL), px(896. + MIRROR_CHROME_H)),
             )
         }
 
@@ -2837,6 +2800,8 @@ mod tests {
                 Err("test opener".to_owned())
             }));
             let mut cx = TestAppContext::single();
+            let mut config = config;
+            config.default_volume = Some(cx.new(|_| config.initial_volume));
             let for_view = link.clone();
             let (view, _) =
                 cx.add_window_view(|_window, cx| MirrorView::new_with_config(for_view, config, cx));
@@ -2859,11 +2824,27 @@ mod tests {
 
         fn draw(&mut self) {
             let view = self.view.clone();
+            // TestWindow::resize records the requested size without emitting the OS event.
+            if let Some(requested) = self.cx.update(|w, app| {
+                (view.read(app).rail_resize_from.is_some() && w.bounds().size != w.viewport_size())
+                    .then(|| w.bounds().size)
+            }) {
+                self.cx.simulate_resize(requested);
+            }
             self.cx.update(|window, cx| {
                 view.update(cx, |_, cx| cx.notify());
                 let _clear = window.draw(cx);
             });
             self.cx.run_until_parked();
+        }
+
+        fn click(&mut self, id: &'static str) {
+            let bounds = self
+                .cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            self.cx.simulate_click(bounds.center(), Modifiers::none());
+            self.draw();
         }
 
         fn commands(&self) -> Vec<MirrorInputCommand> {
@@ -2948,7 +2929,7 @@ mod tests {
         // First portrait frame: trim a 420-wide default window to the phone's
         // aspect instead of leaving the 1080/2400 canvas letterboxed sideways.
         let (portrait_w, portrait_h) =
-            fitted_mirror_content_size(1080, 2400, 420.0, 950.0, 1920.0, 1040.0, None);
+            fitted_mirror_content_size(1080, 2400, 0.0, 950.0, 1920.0, 1040.0, None);
         assert!(portrait_w < 420.0 && portrait_w > 390.0, "{portrait_w}");
         assert!((portrait_h - 950.0).abs() < 1.0, "{portrait_h}");
         assert!(
@@ -2956,7 +2937,7 @@ mod tests {
             "portrait canvas fills the window width: {portrait_w}x{portrait_h}"
         );
 
-        let (w, h) = fitted_mirror_content_size(2400, 1080, 420.0, 950.0, 1920.0, 1040.0, None);
+        let (w, h) = fitted_mirror_content_size(2400, 1080, 0.0, 950.0, 1920.0, 1040.0, None);
         assert!(w > h, "landscape window should be wider than tall: {w}x{h}");
         assert!(
             w <= 1920.0 * 0.86 + 1.0,
@@ -2972,7 +2953,7 @@ mod tests {
         let restored = fitted_mirror_content_size(
             1080,
             2400,
-            1651.0,
+            chrome::RAIL,
             813.0,
             1920.0,
             1040.0,
@@ -2984,6 +2965,7 @@ mod tests {
     #[test]
     fn standalone_app_forces_tablet_viewport_after_first_stream() {
         let mut h = Harness::new_standalone_app();
+        assert!(h.cx.debug_bounds("mirror-rail-toggle").is_none());
         let canvas =
             h.cx.read(|app| h.view.read(app).canvas_bounds())
                 .expect("app canvas laid out");
@@ -3092,42 +3074,195 @@ mod tests {
     }
 
     #[test]
-    fn mirror_controls_live_in_one_bottom_dock_with_no_top_toolbar() {
-        let h = Harness::new();
-        assert!(
-            h.cx.debug_bounds("mirror-toolbar").is_none(),
-            "the old top toolbar must not be rendered"
-        );
-        let dock = h.cx.debug_bounds("mirror-dock").expect("bottom dock");
-        let tray = h.cx.debug_bounds("mirror-nav-bar").expect("bottom tray");
-        let canvas =
-            h.cx.read(|app| h.view.read(app).canvas_bounds())
-                .expect("canvas");
-        assert!((f32::from(dock.size.height) - 54.0).abs() < 0.6);
-        assert!((f32::from(tray.size.height) - 38.0).abs() < 0.6);
-        assert!(
-            (f32::from(dock.origin.y) - f32::from(canvas.origin.y + canvas.size.height)).abs()
-                < 0.6
-        );
-        assert!((f32::from(dock.origin.y + dock.size.height) - 950.0).abs() < 0.6);
-        for id in [
-            "mirror-nav-back",
-            "mirror-nav-home",
-            "mirror-nav-menu",
-            "mirror-vol-toggle",
-            "mirror-mute-btn",
-            "mirror-pin",
-        ] {
-            let button =
-                h.cx.debug_bounds(id)
-                    .unwrap_or_else(|| panic!("missing {id}"));
-            assert!(
-                f32::from(button.origin.y) >= f32::from(dock.origin.y)
-                    && f32::from(button.origin.y + button.size.height)
-                        <= f32::from(dock.origin.y + dock.size.height),
-                "{id} {button:?} must be inside the bottom dock {dock:?}"
+    fn unlock_card_respects_settings_and_dismissal_only_lasts_one_lock() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.push_frame(1);
+        h.draw();
+        let geometry = |h: &Harness| {
+            h.cx.read(|app| {
+                let v = h.view.read(app);
+                (v.canvas_bounds(), v.decoder_fit.get())
+            })
+        };
+        let initial = geometry(&h);
+        let lock = |h: &mut Harness, locked, bound| {
+            h.link
+                .events
+                .lock()
+                .unwrap()
+                .push(MirrorStateEvent::TrustStatus {
+                    locked,
+                    bound,
+                    enable_status: 1,
+                    authenticating: false,
+                    message: String::new(),
+                });
+            h.draw();
+            assert_eq!(geometry(h), initial);
+            assert_eq!(
+                h.cx.read(|app| h.view.read(app).trust_bounds.get()),
+                h.cx.debug_bounds("mirror-trust-card")
             );
+        };
+        lock(&mut h, true, false);
+        h.click("mirror-trust-action");
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::TrustBind { unlock_ui: true })
+        ));
+        assert!(h.cx.debug_bounds("mirror-trust-action").is_none());
+        h.click("mirror-trust-dismiss");
+        assert_eq!(geometry(&h), initial);
+        lock(&mut h, true, true);
+        assert!(h.cx.debug_bounds("mirror-trust-card").is_none());
+        lock(&mut h, false, true);
+        lock(&mut h, true, true);
+        h.click("mirror-trust-action");
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::TrustUnlock { unlock_ui: true })
+        ));
+        h.cx.update(|_, app| {
+            h.view.update(app, |view, _| {
+                view.config
+                    .windows_hello_enabled
+                    .store(false, Ordering::Relaxed)
+            });
+        });
+        lock(&mut h, true, false);
+        assert!(h.cx.debug_bounds("mirror-trust-card").is_some());
+        assert!(h.cx.debug_bounds("mirror-trust-action").is_none());
+    }
+
+    #[test]
+    fn desktop_shortcuts_do_not_reach_the_phone() {
+        let mut h = Harness::new();
+        h.streaming();
+        let focus = h.cx.read(|cx| h.view.read(cx).focus_handle.clone());
+        h.cx.update(|window, app| window.focus(&focus, app));
+        h.cx.simulate_keystrokes("ctrl-b");
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-rail").is_none());
+        h.cx.simulate_keystrokes("ctrl-b ctrl-m");
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-rail").is_some());
+        assert_eq!(h.volumes.lock().unwrap().last(), Some(&0.));
+        h.click("mirror-vol-toggle");
+        assert!(h.cx.debug_bounds("mirror-volume").is_some());
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-volume").is_none());
+        assert!(h.commands().is_empty());
+    }
+
+    #[test]
+    fn hovering_a_rail_button_reports_a_tooltip_and_clears_it_on_leave() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.push_frame(1);
+        h.draw();
+        let btn = h.cx.debug_bounds("mirror-pin").unwrap();
+        h.cx.simulate_mouse_move(btn.center(), None, Modifiers::none());
+        h.cx.run_until_parked();
+        h.cx.executor().advance_clock(Duration::from_millis(900));
+        h.draw();
+        let tip =
+            h.cx.debug_bounds("mirror-tooltip")
+                .expect("tooltip painted");
+        let rect =
+            h.cx.read(|app| h.view.read(app).tooltip_bounds.get())
+                .expect("overlay exclusion measured");
+        assert!(rect.contains(&tip.center()));
+        let canvas = h.cx.read(|app| h.view.read(app).canvas_bounds()).unwrap();
+        assert!(rect.left() < canvas.right());
+        h.cx.simulate_mouse_move(canvas.center(), None, Modifiers::none());
+        h.cx.executor().advance_clock(Duration::from_millis(600));
+        h.draw();
+        assert!(
+            h.cx.read(|app| h.view.read(app).tooltip_bounds.get())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn controls_are_separate_from_phone_input_and_rail_can_be_restored() {
+        let mut h = Harness::new();
+        h.streaming();
+        for width in [320., 420., 720.] {
+            h.cx.simulate_resize(size(px(width), px(540.)));
+            h.draw();
+            let dock = h.cx.debug_bounds("mirror-dock").unwrap();
+            let rail = h.cx.debug_bounds("mirror-rail").unwrap();
+            let canvas = h.cx.read(|app| h.view.read(app).canvas_bounds()).unwrap();
+            assert_eq!(canvas.right(), rail.left());
+            assert_eq!(canvas.bottom(), dock.top());
+            assert_eq!(dock.size.height, px(MIRROR_CHROME_H));
+            for id in ["mirror-nav-back", "mirror-nav-home", "mirror-nav-menu"] {
+                let rect = h.cx.debug_bounds(id).unwrap();
+                assert!(dock.contains(&rect.center()));
+            }
+            let toggle = h.cx.debug_bounds("mirror-rail-toggle").unwrap();
+            assert!(dock.contains(&toggle.center()));
+            assert!(toggle.left() > h.cx.debug_bounds("mirror-nav-menu").unwrap().right());
+            for id in ["mirror-pin", "mirror-vol-toggle"] {
+                let rect = h.cx.debug_bounds(id).unwrap();
+                assert!(rail.contains(&rect.center()));
+            }
         }
+        for id in [
+            "mirror-keys",
+            "mirror-apps",
+            "mirror-settings",
+            "mirror-fullscreen",
+            "mirror-compact",
+        ] {
+            assert!(h.cx.debug_bounds(id).is_none());
+        }
+        let geometry = |h: &mut Harness| {
+            h.cx.read(|app| {
+                let view = h.view.read(app);
+                let bounds = view.canvas_bounds().unwrap();
+                (
+                    bounds,
+                    view.decoder_fit.get(),
+                    view.phone_point(bounds.center()),
+                )
+            })
+        };
+        let original = geometry(&mut h);
+        let toggle = h.cx.debug_bounds("mirror-rail-toggle").unwrap();
+        for visible in [false, true] {
+            h.click("mirror-rail-toggle");
+            assert_eq!(h.cx.debug_bounds("mirror-rail").is_some(), visible);
+            assert_eq!(geometry(&mut h), original);
+            let width = h.cx.update(|w, _| w.viewport_size().width);
+            assert_eq!(
+                width,
+                original.0.size.width + px(if visible { chrome::RAIL } else { 0. })
+            );
+            assert_eq!(h.cx.debug_bounds("mirror-rail-toggle"), Some(toggle));
+        }
+        assert!(h.commands().is_empty());
+        h.cx.simulate_resize(size(px(320.), px(540.)));
+        h.draw();
+        let narrow = geometry(&mut h);
+        let toggle = h.cx.debug_bounds("mirror-rail-toggle").unwrap();
+        h.click("mirror-vol-toggle");
+        assert_eq!(h.cx.debug_bounds("mirror-rail-toggle"), Some(toggle));
+        h.click("mirror-rail-toggle");
+        assert_eq!(geometry(&mut h).0.size, narrow.0.size);
+        assert_eq!(h.cx.debug_bounds("mirror-rail-toggle"), Some(toggle));
+        h.click("mirror-rail-toggle");
+        assert_eq!(geometry(&mut h), narrow);
+        h.click("mirror-nav-home");
+        assert!(matches!(
+            h.commands().last(),
+            Some(MirrorInputCommand::Command {
+                command_type: CommandType::Home,
+                down: false
+            })
+        ));
     }
 
     #[test]
@@ -3201,25 +3336,6 @@ mod tests {
         h.draw();
         assert_eq!(phase(&h), Phase::AwaitingPhone);
 
-        // The phone can follow its RTSP port announcement with a zero-port
-        // status update before sending the first picture.
-        for port in [7236, 0] {
-            h.link
-                .events
-                .lock()
-                .unwrap()
-                .push(MirrorStateEvent::Configured {
-                    session_id: 1,
-                    screen_id: 0,
-                    width: 1080,
-                    height: 2340,
-                    mirror_port: port,
-                    is_landscape: false,
-                });
-            h.draw();
-            assert_eq!(phase(&h), Phase::AwaitingVideo);
-        }
-
         h.streaming();
         assert_eq!(
             phase(&h),
@@ -3248,6 +3364,66 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_replaces_the_stopped_link_once_and_keeps_the_canvas() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.push_frame(1);
+        let fresh = MirrorLink::detached();
+        let replacement = fresh.clone();
+        let attempts = Rc::new(Cell::new(0));
+        let calls = attempts.clone();
+        let hello =
+            h.cx.read(|app| h.view.read(app).config.windows_hello_enabled.clone());
+        h.cx.update(|_, app| {
+            h.view.update(app, |view, _| {
+                view.apply_volume(0.4);
+                let fit = view.decoder_fit.get();
+                view.reconnect = Some(Box::new(move |_, target, gain| {
+                    assert_eq!(target, fit);
+                    assert!((gain - 0.4).abs() < 0.001);
+                    calls.set(calls.get() + 1);
+                    (calls.get() > 1).then(|| (replacement.clone(), SessionOwner::Detached))
+                }));
+            });
+        });
+        h.draw();
+        let canvas = h.cx.debug_bounds("mirror-dock");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_none());
+        let stop = || MirrorStateEvent::Stopped {
+            reason: "stopped".into(),
+        };
+        h.link.events.lock().unwrap().push(stop());
+        h.draw();
+        h.click("mirror-reconnect");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_some());
+        hello.store(false, Ordering::Relaxed);
+        h.click("mirror-reconnect");
+        assert!(h.cx.debug_bounds("mirror-reconnect").is_none());
+        assert_eq!(attempts.get(), 2);
+        assert!(
+            h.cx.read(|app| Arc::ptr_eq(&h.view.read(app).config.windows_hello_enabled, &hello))
+        );
+        assert!(h.commands().is_empty());
+        h.link.events.lock().unwrap().push(stop());
+        fresh
+            .events
+            .lock()
+            .unwrap()
+            .push(MirrorStateEvent::AwaitingPhoneConfirmation);
+        h.draw();
+        assert_eq!(
+            h.cx.read(|app| h.view.read(app).phase().clone()),
+            Phase::AwaitingPhone
+        );
+        h.link = fresh;
+        h.streaming();
+        h.push_frame(1);
+        h.draw();
+        assert!(h.cx.debug_bounds("mirror-overlay").is_none());
+        assert_eq!(canvas, h.cx.debug_bounds("mirror-dock"));
+    }
+
+    #[test]
     fn pointer_keyboard_and_navigation_forward_to_phone() {
         let mut h = Harness::new();
         h.streaming();
@@ -3263,13 +3439,32 @@ mod tests {
         h.cx.simulate_mouse_down(centre, MouseButton::Left, Modifiers::none());
         assert_eq!(
             h.commands(),
-            vec![MirrorInputCommand::Touch {
-                action: TouchAction::Down,
+            vec![MirrorInputCommand::Mouse {
+                action: MouseAction::LeftDown,
                 x: 540,
-                y: 1200
+                y: 1200,
+                scroll_delta: 0,
             }]
         );
         h.cx.simulate_mouse_up(centre, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            h.commands(),
+            vec![
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::LeftDown,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 0,
+                },
+                MirrorInputCommand::Mouse {
+                    action: MouseAction::LeftUp,
+                    x: 540,
+                    y: 1200,
+                    scroll_delta: 0,
+                }
+            ],
+            "desktop clicks must use the protocol's mouse path, not touch injection"
+        );
 
         // Keyboard input: Enter and Escape -> Back.
         h.sent.lock().unwrap().clear();
@@ -3834,10 +4029,65 @@ mod tests {
     }
 
     #[test]
+    fn slider_and_wheel_change_only_local_gain_and_keep_canvas_stable() {
+        let mut h = Harness::new();
+        h.streaming();
+        let bounds = |h: &mut Harness| h.cx.read(|app| h.view.read(app).canvas_bounds());
+        let initial = bounds(&mut h);
+        h.click("mirror-vol-toggle");
+        let track = h.cx.debug_bounds("mirror-slider").unwrap();
+        h.cx.simulate_click(track.center(), Modifiers::none());
+        h.draw();
+        let gain = |h: &mut Harness| h.cx.read(|app| h.view.read(app).volume.gain());
+        assert!((gain(&mut h) - 0.5).abs() < 0.011);
+        h.cx.simulate_event(gpui::ScrollEvent {
+            position: track.center(),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        h.draw();
+        let adjusted = gain(&mut h);
+        assert!((adjusted - 0.46).abs() < 0.011);
+        h.click("mirror-mute-btn");
+        assert_eq!(gain(&mut h), 0.);
+        h.click("mirror-mute-btn");
+        assert_eq!(gain(&mut h), adjusted);
+        h.click("mirror-volume-close");
+        assert_eq!(initial, bounds(&mut h));
+        assert!(h.commands().is_empty());
+    }
+
+    #[test]
+    fn volume_timeout_waits_for_release_and_restores_navigation() {
+        let mut h = Harness::new();
+        h.streaming();
+        h.click("mirror-vol-toggle");
+        let slider = h.cx.debug_bounds("mirror-slider").unwrap();
+        h.cx.simulate_mouse_down(slider.center(), MouseButton::Left, Modifiers::none());
+        h.cx.executor().advance_clock(Duration::from_secs(3));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_some());
+        h.cx.simulate_mouse_up(slider.center(), MouseButton::Left, Modifiers::none());
+        h.cx.executor().advance_clock(Duration::from_millis(1500));
+        h.tick();
+        h.click("mirror-mute-btn");
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_some());
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        h.tick();
+        assert!(h.cx.debug_bounds("mirror-slider").is_none());
+        assert!(h.cx.debug_bounds("mirror-nav-home").is_some());
+        assert!(h.commands().is_empty());
+    }
+
+    #[test]
     fn mirror_audio_defaults_audible_and_settings_volume_applies_live() {
         let mut h = Harness::new();
         let view = h.view.clone();
-        let volume = |h: &mut Harness| h.cx.read(|app| view.read(app).volume);
+        let volume = |h: &mut Harness| h.cx.read(|app| view.read(app).volume.gain());
         let applied = |h: &Harness| h.volumes.lock().map(|q| q.clone()).unwrap_or_default();
 
         // A fresh window starts at full local volume instead of the old mute.
@@ -3846,15 +4096,15 @@ mod tests {
 
         // Typing a Settings percentage updates the already-open window's
         // audio worker; no reopen is needed to hear the change.
+        let setting =
+            h.cx.read(|app| view.read(app).config.default_volume.clone().unwrap());
         h.cx.update(|_, app| {
-            view.update(app, |view, _| {
-                view.config
-                    .default_volume
-                    .store(0.55_f32.to_bits(), Ordering::Relaxed);
-            });
+            view.update(app, |view, _| view.apply_volume(0.3));
+            setting.write(app, 1.0);
         });
-        h.cx.executor()
-            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.run_until_parked();
+        assert_eq!(volume(&mut h).to_bits(), 1.0_f32.to_bits());
+        h.cx.update(|_, app| setting.write(app, 0.55));
         h.cx.run_until_parked();
         h.draw();
         assert_eq!(volume(&mut h).to_bits(), 0.55_f32.to_bits());
@@ -3867,13 +4117,7 @@ mod tests {
         );
 
         // An explicit 0% choice through Settings really mutes the live worker.
-        h.cx.update(|_, app| {
-            view.update(app, |view, _| {
-                view.config.default_volume.store(0, Ordering::Relaxed);
-            });
-        });
-        h.cx.executor()
-            .advance_clock(Duration::from_millis(TICK_MS + 1));
+        h.cx.update(|_, app| setting.write(app, 0.));
         h.cx.run_until_parked();
         h.draw();
         assert!(volume(&mut h) <= 0.000_1);
@@ -3893,7 +4137,10 @@ mod tests {
                 });
             });
         });
-        h.cx.simulate_resize(gpui::size(px(300.), px(670.)));
+        h.cx.simulate_resize(gpui::size(
+            px(300. + chrome::RAIL),
+            px(616. + MIRROR_CHROME_H),
+        ));
         h.draw();
         h.draw();
         // The headless window is at 2x scale: the decoder receives the real

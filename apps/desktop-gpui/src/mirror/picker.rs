@@ -122,6 +122,9 @@ impl AppPickerView {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let ready = watched.lock().ok().is_some_and(|guard| guard.is_some());
                 if !ready {
                     continue;
@@ -196,17 +199,18 @@ impl Render for AppPickerView {
             div()
                 .flex_1()
                 .flex()
-                .flex_col()
                 .items_center()
-                .justify_center()
-                .px(px(16.))
-                .text_size(px(ui::CAPTION.size))
-                .text_color(argb(p.text_secondary))
-                .child(if failed.is_some() {
-                    "暂时无法读取最近应用，可以刷新或输入包名。"
-                } else {
-                    "手机没有返回最近应用。"
-                })
+                .child(ui::empty_state(
+                    "picker-empty",
+                    ui::Icon::Phone,
+                    if failed.is_some() {
+                        "暂时无法读取应用"
+                    } else {
+                        "暂无最近使用的应用"
+                    },
+                    "点击刷新，或在下方输入应用包名打开。",
+                    p,
+                ))
                 .into_any_element()
         } else {
             let rows: Vec<gpui::AnyElement> = apps
@@ -234,28 +238,26 @@ impl Render for AppPickerView {
                         .px(px(10.))
                         .py(px(8.))
                         .rounded(px(ui::CARD_RADIUS))
-                        .flex_shrink_0()
                         .bg(argb(p.layer))
-                        .border_1()
-                        .border_color(argb(p.card_stroke))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(10.))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(argb(p.attention_bg)))
+                        .hover(move |style| style.bg(argb(p.subtle_hover)))
+                        .active(move |style| style.bg(argb(p.subtle_pressed)))
                         .child(
                             div()
-                                .w(px(32.))
-                                .h(px(32.))
+                                .size(px(32.))
+                                .flex_shrink_0()
                                 .rounded(px(8.))
-                                .bg(argb(p.accent))
+                                .bg(argb(p.accent_tint(0x18)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(15.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(argb(p.on_accent))
+                                .text_color(argb(p.accent_text))
                                 .child(avatar),
                         )
                         .child(
@@ -266,16 +268,13 @@ impl Render for AppPickerView {
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(
-                                    div()
-                                        .text_size(px(ui::BODY.size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                    ui::text(ui::BODY_STRONG)
                                         .text_color(argb(p.text))
                                         .text_ellipsis()
                                         .child(title),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(ui::CAPTION.size))
+                                    ui::text(ui::CAPTION)
                                         .text_color(argb(p.text_secondary))
                                         .text_ellipsis()
                                         .child(pkg),
@@ -301,7 +300,7 @@ impl Render for AppPickerView {
                 .track_scroll(&self.list_scroll)
                 .flex()
                 .flex_col()
-                .gap(px(7.))
+                .gap(px(4.))
                 .children(rows)
                 .into_any_element()
         };
@@ -360,12 +359,12 @@ impl Render for AppPickerView {
                         div()
                             .text_size(px(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("最近使用的应用"),
+                            .child("最近使用的手机应用"),
                     )
                     .child(refresh),
             )
             .child(body)
-            .child(div().h(px(1.)).w_full().bg(argb(p.divider)))
+            .child(ui::divider(p))
             .child(
                 div()
                     .flex()
@@ -397,9 +396,9 @@ impl Render for AppPickerView {
                     .into_any_element()
             }))
             .child(
-                div()
-                    .text_size(px(ui::CAPTION.size))
-                    .text_color(argb(p.text_tertiary))
+                ui::text(ui::CAPTION)
+                    .text_color(argb(p.text_secondary))
+                    .text_ellipsis()
                     .child(format!("独立窗口 · {}", self.peer_name)),
             )
     }
@@ -441,6 +440,8 @@ mod ui_tests {
             touch_id_available: false,
             inbox_dir: None,
             on_file_received: None,
+            file_router: None,
+            sync_clipboard: false,
         }
     }
 

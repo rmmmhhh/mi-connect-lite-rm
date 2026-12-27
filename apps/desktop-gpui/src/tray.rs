@@ -2,46 +2,46 @@
 //!
 //! The tray owns a hidden message window on its own thread. Left click
 //! raises the GPUI panel window, right click opens a small menu with an
-//! exit entry that posts WM_CLOSE so the receiver winds down gracefully.
+//! exit entry that asks the GPUI loop to shut down gracefully.
 
+use std::collections::VecDeque;
+use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ILCreateFromPathW, ILFindLastID, ILFree, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, SHOpenFolderAndSelectItems, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON,
     HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON, IsWindowVisible, LR_LOADFROMFILE, LoadImageW,
-    MENU_ITEM_FLAGS, PostMessageW, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    MENU_ITEM_FLAGS, PostMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 /// Set when the tray menu asks the app to exit; the close interceptor then
 /// lets the window go instead of hiding it.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static APP_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Process id of the shell, captured at startup so the tray callback can
-/// restrict its window search to this process.
-static MAIN_PID: OnceLock<u32> = OnceLock::new();
+/// The resident GPUI panel lives for the lifetime of this process.
+static PANEL_HWND: OnceLock<isize> = OnceLock::new();
 
-/// Window handle of the panel, stored as an isize because HWND is !Send.
-static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
-
-/// Window title of the GPUI panel window.
-const PANEL_TITLE: &str = "MiConnectLite";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 /// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
@@ -135,9 +135,21 @@ pub fn quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
 }
 
+/// Requests an ordinary GPUI shutdown. The main-thread poller consumes this
+/// flag and calls `cx.quit()`; posting `WM_QUIT` from the tray thread skips
+/// window teardown and can hang while the quick-send shelf is alive.
+pub(crate) fn request_app_quit() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    APP_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Consumes a tray-initiated application quit request on the GPUI thread.
+pub fn take_app_quit_request() -> bool {
+    APP_QUIT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 /// Starts the tray icon thread.
 pub fn start() -> Result<(), String> {
-    bind_process_id();
     let icon_path = write_icon_file()?;
     std::thread::Builder::new()
         .name("mcl-tray".to_owned())
@@ -146,11 +158,14 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
-/// Records this process id so `find_panel_hwnd` only matches our own window.
-///
-/// Called by `start`, and by the screenshot mode, which runs without a tray.
-pub fn bind_process_id() {
-    let _ = MAIN_PID.set(std::process::id());
+/// Bind the main window once, before the tray thread starts.
+pub fn bind_panel(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(raw) = handle.as_raw()
+    {
+        let _ = PANEL_HWND.set(raw.hwnd.get());
+    }
 }
 
 /// The shelf window belonging to this process, if it has been created yet.
@@ -174,8 +189,9 @@ pub fn is_panel_window_visible() -> bool {
     find_panel_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
-/// Shows the send shelf above the tray icon without taking focus away from
-/// the window the file is being dragged from.
+/// Shows the send shelf fixed in the bottom-right corner of the primary work
+/// area, topmost over normal windows, without taking focus away from the
+/// window the file is being dragged from.
 pub fn show_shelf_window() {
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
@@ -183,8 +199,8 @@ pub fn show_shelf_window() {
     unsafe {
         // Position and size explicitly in physical pixels. `SetWindowPos`
         // takes the outer window rect, while GPUI lays the view out for the
-        // client area; add the invisible DWM frame so the 360x158 DIP content
-        // fits without clipping.
+        // client area; add the invisible DWM frame so the `SHELF_W x SHELF_H`
+        // DIP content fits without clipping.
         let mut area = RECT::default();
         let _ = SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -225,22 +241,13 @@ pub fn show_shelf_window() {
                 let _ = DeleteObject(region.into());
             }
         }
-        // Anchor above the tray icon (the last tray click), bottom-right by
-        // default. This is the same placement rule as the main panel.
+        // Always pin the quick-send shelf to the bottom-right corner of the
+        // primary work area instead of following the last tray click (which
+        // moves into Windows' hidden overflow flyout when collapsed).
         let margin = (8.0 * scale).round() as i32;
         let popup_gap = (12.0 * scale).round() as i32;
-        let anchor_x = TRAY_ANCHOR_X.load(Ordering::SeqCst);
-        let anchor_y = TRAY_ANCHOR_Y.load(Ordering::SeqCst);
-        let (anchor_x, anchor_y) = if anchor_x == 0 && anchor_y == 0 {
-            (
-                area.right - outer_width / 2 - popup_gap,
-                area.bottom - popup_gap,
-            )
-        } else {
-            (anchor_x, anchor_y)
-        };
-        let mut x = anchor_x - outer_width / 2;
-        let mut y = anchor_y - outer_height - popup_gap;
+        let mut x = area.right - outer_width - popup_gap;
+        let mut y = area.bottom - outer_height - popup_gap;
         if x < area.left + margin {
             x = area.left + margin;
         }
@@ -265,15 +272,17 @@ pub fn show_shelf_window() {
     }
 }
 
-/// Resizes one of this process's GPUI windows to `content_width × content_height`
-/// logical pixels while keeping it centred on its old position and clamped to
-/// the monitor's work area. Used when a mirrored phone rotates between portrait
-/// and landscape: the window must grow sideways, not become a small landscape
-/// letterbox inside a tall portrait frame.
+fn fit_axis(origin: i32, extent: i32, start: i32, end: i32) -> i32 {
+    origin.clamp(start, (end - extent).max(start))
+}
+
+/// Centre a rotated phone or keep the video anchored when expanding the toolbar.
+/// Move only as far as needed to fit the monitor's work area.
 pub fn fit_own_window_content(
     window: &mut gpui::Window,
     content_width: f32,
     content_height: f32,
+    centre: bool,
 ) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Graphics::Gdi::{
@@ -325,12 +334,16 @@ pub fn fit_own_window_content(
             work = info.rcWork;
         }
 
-        let old_cx = (outer.left + outer.right) / 2;
-        let old_cy = (outer.top + outer.bottom) / 2;
-        let max_x = (work.right - target_w).max(work.left);
-        let max_y = (work.bottom - target_h).max(work.top);
-        let x = (old_cx - target_w / 2).clamp(work.left, max_x);
-        let y = (old_cy - target_h / 2).clamp(work.top, max_y);
+        let (left, top) = if centre {
+            (
+                (outer.left + outer.right - target_w) / 2,
+                (outer.top + outer.bottom - target_h) / 2,
+            )
+        } else {
+            (outer.left, outer.top)
+        };
+        let x = fit_axis(left, target_w, work.left, work.right);
+        let y = fit_axis(top, target_h, work.top, work.bottom);
         // Move only here; let GPUI's own `Window::resize` change the size. A
         // synchronous SetWindowPos resize re-enters GPUI's renderer resize
         // from inside the effect cycle and left the swap chain/UI at a stale
@@ -494,19 +507,12 @@ pub fn take_show_request() -> bool {
 
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Requests the gpui main loop to dismiss the panel with its close
-/// animation. The tray thread cannot hide the window directly: the fade has
-/// to be rendered first, and only then is the Win32 window hidden.
-pub(crate) fn request_hide() {
-    HIDE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+// Resolve the click on the UI thread, where a closing panel can be reopened.
+static TOGGLE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Consumes a pending hide request (polled from the gpui main loop).
-pub fn take_hide_request() -> bool {
-    HIDE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+pub(crate) fn take_toggle_request() -> bool {
+    TOGGLE_REQUESTED.swap(false, Ordering::SeqCst)
 }
-
-static HIDE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Consumes a pending system-wake notification delivered via `WM_POWERBROADCAST`.
 pub fn take_wake_request() -> bool {
@@ -535,9 +541,6 @@ pub fn animations_enabled() -> bool {
 /// Screen coordinates of the last tray click (the tray icon position).
 static CLICK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static CLICK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// Last tray click position kept as the anchor for the send shelf.
-static TRAY_ANCHOR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static TRAY_ANCHOR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Consumes the last tray-click position (physical pixels).
 #[must_use]
@@ -549,28 +552,79 @@ pub fn take_click_point() -> Option<(i32, i32)> {
 
 /// Tray host window, stored once the icon is registered so other threads can
 /// raise balloon notifications through it.
-static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Action requested when the user clicks a synced phone notification toast.
+/// Action requested when the user clicks a Windows toast notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToastActivation {
-    /// Target phone short DID when known.
-    pub peer_did: String,
-    /// Target phone socket address (`ip:port`) when known.
-    pub peer_addr: String,
-    /// Source Android package name (e.g. `com.tencent.mm`).
-    pub package_name: String,
-    /// Human-readable app name (e.g. `微信`).
-    pub app_name: String,
+pub enum ToastActivation {
+    /// Open a synced phone application in a standalone mirror window.
+    OpenPhoneApp {
+        /// Target phone short DID when known.
+        peer_did: String,
+        /// Target phone socket address (`ip:port`) when known.
+        peer_addr: String,
+        /// Source Android package name (e.g. `com.tencent.mm`).
+        package_name: String,
+        /// Human-readable app name (e.g. `微信`).
+        app_name: String,
+    },
+    /// Open Windows Explorer and select the received file(s).
+    RevealFiles {
+        /// Received file paths to select inside their containing folder.
+        paths: Vec<PathBuf>,
+        /// Containing directory fallback if the files were moved or removed.
+        fallback_dir: PathBuf,
+    },
+    /// Copy synced clipboard text back to the local pasteboard and show Clipboard.
+    CopyClipboardText {
+        /// Text to copy.
+        text: String,
+    },
+    /// Bring the main panel forward and open a named tab (`"share"`, `"clipboard"`, `"notifications"`).
+    OpenTab {
+        /// Target tab identifier.
+        tab: String,
+    },
+    /// Accept or reject a pending incoming file transfer offer.
+    RespondFileOffer {
+        /// Correlation ID matching `ServiceCommand::RespondFileOffer`.
+        offer_id: u64,
+        /// `true` to accept, `false` to reject.
+        accept: bool,
+    },
 }
 
 static TOAST_ACTIVATIONS: OnceLock<std::sync::Mutex<Vec<ToastActivation>>> = OnceLock::new();
+type RetainedToast = (
+    Option<String>,
+    windows::UI::Notifications::ToastNotification,
+);
+
+/// Keeps recent interactive `WinRT` `ToastNotification` COM objects alive so
+/// clicks from Windows 11 Notification Center still fire `Activated`.
+static ACTIVE_TOASTS: OnceLock<std::sync::Mutex<VecDeque<RetainedToast>>> = OnceLock::new();
+
+const MAX_RETAINED_TOASTS: usize = 16;
 
 fn toast_activations() -> &'static std::sync::Mutex<Vec<ToastActivation>> {
     TOAST_ACTIVATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Drains any pending phone-notification toast clicks.
+fn retain_toast(tag: Option<&str>, toast: windows::UI::Notifications::ToastNotification) {
+    let queue = ACTIVE_TOASTS.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
+    let Ok(mut guard) = queue.lock() else {
+        return;
+    };
+    if let Some(tag) = tag {
+        guard.retain(|(existing, _)| existing.as_deref() != Some(tag));
+    }
+    while guard.len() >= MAX_RETAINED_TOASTS {
+        guard.pop_front();
+    }
+    guard.push_back((tag.map(str::to_owned), toast));
+}
+
+/// Drains any pending Windows toast notification clicks.
 #[must_use]
 pub fn take_toast_activations() -> Vec<ToastActivation> {
     toast_activations()
@@ -676,40 +730,246 @@ pub fn register_app_identity() {
     }
 }
 
-/// Shows a Windows 11 toast notification for an arriving file.
-///
-/// Uses the WinRT toast API rather than the legacy `NIF_INFO` balloon: the
-/// balloon is silently swallowed into the notification centre on Windows 11,
-/// while a WinRT toast pops immediately. Requires an `AppUserModelID` on the
-/// process (set in `main`), otherwise Windows drops the toast.
-pub fn notify(title: &str, body: &str) {
-    notify_with_activation(title, body, None);
+/// Built-in Windows notification `.wav` files in `%SystemRoot%\Media`, listed
+/// by their original Windows filenames.
+pub fn list_windows_notification_sounds() -> Vec<(String, String)> {
+    const CANDIDATES: &[&str] = &[
+        "Windows Notify System Generic",
+        "Windows Notify Messaging",
+        "Windows Notify Email",
+        "Windows Notify Calendar",
+        "Windows Notify",
+        "Windows Balloon",
+        "Windows Ding",
+        "Windows Foreground",
+        "Windows Message Nudge",
+        "Windows Proximity Notification",
+        "chimes",
+        "chord",
+        "ding",
+        "notify",
+        "tada",
+    ];
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let media_dir = root.join("Media");
+    let mut found: Vec<(String, String)> = CANDIDATES
+        .iter()
+        .filter_map(|name| {
+            let path = media_dir.join(format!("{name}.wav"));
+            path.is_file()
+                .then(|| ((*name).to_owned(), path.to_string_lossy().into_owned()))
+        })
+        .collect();
+    if found.is_empty() {
+        found = CANDIDATES
+            .iter()
+            .map(|name| {
+                let path = media_dir.join(format!("{name}.wav"));
+                ((*name).to_owned(), path.to_string_lossy().into_owned())
+            })
+            .collect();
+    }
+    found
 }
 
-/// Shows a Windows 11 toast notification that opens a phone app window when clicked.
-pub fn notify_phone_app(title: &str, body: &str, activation: Option<ToastActivation>) {
-    notify_with_activation(title, body, activation);
+/// Plays the user's configured notification sound asynchronously via Win32
+/// `PlaySoundW` (system sound alias or custom `.wav` file).
+pub fn play_notification_sound(prefs: &mc_core::notification_center::NotificationPreferences) {
+    use mc_core::notification_center::NotificationSound;
+    use windows::Win32::Media::Audio::{
+        PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT,
+    };
+
+    if !prefs.sound_enabled {
+        return;
+    }
+    match &prefs.sound {
+        NotificationSound::CustomFile(path) => {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+                let wide = to_wide(trimmed);
+                let ok = unsafe {
+                    PlaySoundW(
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+                    )
+                }
+                .as_bool();
+                if ok {
+                    return;
+                }
+            }
+            let fallback = to_wide(
+                mc_core::notification_center::SystemSoundPreset::Default.windows_sound_alias(),
+            );
+            unsafe {
+                let _ = PlaySoundW(
+                    PCWSTR(fallback.as_ptr()),
+                    None,
+                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                );
+            }
+        }
+        NotificationSound::System(preset) => {
+            let alias = to_wide(preset.windows_sound_alias());
+            unsafe {
+                let _ = PlaySoundW(
+                    PCWSTR(alias.as_ptr()),
+                    None,
+                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                );
+            }
+        }
+    }
 }
 
-fn notify_with_activation(title: &str, body: &str, activation: Option<ToastActivation>) {
+/// Shows a Windows 11 system toast honoring the user's custom sound settings.
+pub fn notify_system_with_prefs(
+    title: &str,
+    body: &str,
+    prefs: &mc_core::notification_center::NotificationPreferences,
+    tag: Option<&str>,
+    group: Option<&str>,
+    force_silent: bool,
+    activation: Option<ToastActivation>,
+) {
+    use mc_core::notification_center::NotificationSound;
+
+    let play_custom_wav =
+        !force_silent && prefs.sound_enabled && prefs.custom_sound_path().is_some();
+    let silent = force_silent || !prefs.sound_enabled || play_custom_wav;
+    let audio_src = if silent {
+        None
+    } else {
+        match &prefs.sound {
+            NotificationSound::System(preset) => Some(preset.windows_toast_audio_uri()),
+            NotificationSound::CustomFile(_) => None,
+        }
+    };
+    notify_with_options(
+        title,
+        body,
+        ToastOptions {
+            tag,
+            group,
+            silent,
+            audio_src,
+            activation,
+        },
+    );
+    if play_custom_wav {
+        play_notification_sound(prefs);
+    }
+}
+
+/// Shows or updates a Windows 11 native Toast with a live `<progress>` bar and
+/// real-time speed label (`24.6 MB/s`) during file transfer.
+pub fn notify_transfer_progress(progress: &mc_core::file_notification::TransferProgress) {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let xml = build_progress_toast_xml(progress);
+    let _ = (|| -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml.as_str()))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        // Update progress silently in Action Center. Only the final grouped
+        // receipt may display a banner, even when the sender retries a stream.
+        toast.SetSuppressPopup(true)?;
+        let _ = toast.SetTag(&HSTRING::from(progress.transfer_id.as_str()));
+        let _ = toast.SetGroup(&HSTRING::from(
+            mc_core::file_notification::NOTIFICATION_GROUP,
+        ));
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+            crate::APP_USER_MODEL_ID,
+        ))?;
+        notifier.Show(&toast)?;
+        Ok(())
+    })();
+}
+
+fn build_progress_toast_xml(progress: &mc_core::file_notification::TransferProgress) -> String {
+    let heading = match progress.direction {
+        mc_core::file_notification::TransferDirection::Receive => "正在接收文件",
+        mc_core::file_notification::TransferDirection::Send => "正在发送文件",
+    };
+    let value = if progress.total_bytes > 0 {
+        format!("{:.3}", f64::from(progress.percent) / 100.0)
+    } else {
+        "indeterminate".to_owned()
+    };
+    let speed = if progress.bytes_per_sec > 0 {
+        progress.speed_text.as_str()
+    } else {
+        "传输中…"
+    };
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><progress title=\"{}\" value=\"{}\" valueStringOverride=\"{}\" status=\"{}\"/></binding></visual><audio silent=\"true\"/></toast>",
+        escape_xml(heading),
+        escape_xml(&progress.filename),
+        value,
+        escape_xml(speed),
+        escape_xml(&progress.progress_text),
+    )
+}
+
+struct ToastOptions<'a> {
+    tag: Option<&'a str>,
+    group: Option<&'a str>,
+    silent: bool,
+    audio_src: Option<&'a str>,
+    activation: Option<ToastActivation>,
+}
+
+fn build_toast_xml_with_audio(
+    title: &str,
+    body: &str,
+    silent: bool,
+    audio_src: Option<&str>,
+) -> String {
+    let audio = if silent {
+        "<audio silent=\"true\"/>".to_owned()
+    } else if let Some(src) = audio_src {
+        format!("<audio src=\"{}\"/>", escape_xml(src))
+    } else {
+        String::new()
+    };
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
+        escape_xml(title),
+        escape_xml(body),
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
+    build_toast_xml_with_audio(title, body, silent, None)
+}
+
+fn notify_with_options(title: &str, body: &str, options: ToastOptions<'_>) {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::core::{HSTRING, IInspectable};
 
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\">\
-         <text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(title),
-        escape_xml(body)
-    );
-    let xml = xml.replace("\\\n", "").replace("  ", "");
+    let xml = build_toast_xml_with_audio(title, body, options.silent, options.audio_src);
 
     let result = (|| -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml.as_str()))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
-        if let Some(target) = activation {
+        if let Some(tag) = options.tag {
+            let _ = toast.SetTag(&HSTRING::from(tag));
+        }
+        if let Some(group) = options.group {
+            let _ = toast.SetGroup(&HSTRING::from(group));
+        }
+        let interactive = options.activation.is_some();
+        if let Some(target) = options.activation {
             let handler =
                 TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
                     if let Ok(mut queue) = toast_activations().lock() {
@@ -723,6 +983,9 @@ fn notify_with_activation(title: &str, body: &str, activation: Option<ToastActiv
             crate::APP_USER_MODEL_ID,
         ))?;
         notifier.Show(&toast)?;
+        if interactive {
+            retain_toast(options.tag, toast);
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -770,29 +1033,14 @@ fn notify_balloon(title: &str, body: &str) {
 ///
 /// The click point is captured because the panel is anchored to the tray
 /// icon: the window centres horizontally on it and sits just above.
-fn toggle_panel() {
+pub(crate) fn toggle_panel() {
     let mut point = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut point);
     }
     CLICK_X.store(point.x, Ordering::SeqCst);
     CLICK_Y.store(point.y, Ordering::SeqCst);
-    TRAY_ANCHOR_X.store(point.x, Ordering::SeqCst);
-    TRAY_ANCHOR_Y.store(point.y, Ordering::SeqCst);
-    let Some(hwnd) = find_panel_hwnd() else {
-        eprintln!("[tray] toggle: find_panel_hwnd = None");
-        return;
-    };
-    unsafe {
-        if IsWindowVisible(hwnd).as_bool() {
-            // Not hidden here: the view fades out first, then hides itself.
-            request_hide();
-            eprintln!("[tray] toggle: hide requested");
-        } else {
-            eprintln!("[tray] toggle: requesting show");
-            show_panel();
-        }
-    }
+    TOGGLE_REQUESTED.fetch_xor(true, Ordering::SeqCst);
 }
 
 /// Hides the panel window (used by the close interceptor).
@@ -802,6 +1050,22 @@ pub fn hide_panel() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Ensures the main panel is visible and brought to the foreground (e.g. when
+/// clicking a notification card that opens a tab in the main panel).
+pub fn show_panel_window() {
+    let Some(hwnd) = find_panel_hwnd() else {
+        return;
+    };
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if !visible {
+        position_panel_near(None);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+    activate_panel_window();
 }
 
 /// Restores foreground focus to the still-visible main panel after a file
@@ -902,7 +1166,7 @@ pub fn panel_geometry_dips() -> Option<(f32, f32, f32)> {
     }
 }
 
-/// Resting position of the send shelf: centred near the top of the primary
+/// Resting position of the send shelf: bottom-right corner of the primary
 /// work area, in DIPs (the same coordinate space as `WindowOptions` bounds).
 #[must_use]
 pub fn shelf_origin_dips() -> Option<(f32, f32)> {
@@ -920,8 +1184,10 @@ pub fn shelf_origin_dips() -> Option<(f32, f32)> {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
         let width = crate::drop_shelf::SHELF_W * scale;
-        let x = (area.left + area.right) as f32 / 2.0 - width / 2.0;
-        let y = area.top as f32 + 10.0 * scale;
+        let height = crate::drop_shelf::SHELF_H * scale;
+        let margin = 12.0 * scale;
+        let x = area.right as f32 - width - margin;
+        let y = area.bottom as f32 - height - margin;
         Some((x / scale, y / scale))
     }
 }
@@ -1019,17 +1285,99 @@ pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
     rfd::FileDialog::new().set_title(title).pick_folders()
 }
 
+/// Opens a file picker filtered to `.wav` files for custom notification sounds.
+#[must_use]
+pub fn pick_sound_file(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("音频文件 (WAV)", &["wav"])
+        .pick_file()
+}
+
 /// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`
 /// if the exact file no longer exists on disk.
 pub fn reveal_in_explorer(path: &std::path::Path, fallback_dir: &std::path::Path) {
-    if path.exists() {
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
-    } else {
-        let _ = std::fs::create_dir_all(fallback_dir);
+    reveal_files_in_explorer(&[path.to_path_buf()], fallback_dir);
+}
+
+/// Opens Windows Explorer with all existing `paths` selected inside their
+/// containing folder, falling back to opening `fallback_dir` if none exist.
+pub fn reveal_files_in_explorer(paths: &[PathBuf], fallback_dir: &std::path::Path) {
+    let existing: Vec<PathBuf> = paths.iter().filter(|path| path.exists()).cloned().collect();
+    let fallback = fallback_dir.to_path_buf();
+    if existing.is_empty() {
+        let _ = std::fs::create_dir_all(&fallback);
         let _ = std::process::Command::new("explorer")
-            .arg(fallback_dir)
+            .arg(&fallback)
             .spawn();
+        return;
+    }
+
+    // Run Shell COM selection on a short-lived STA thread so we never touch
+    // GPUI's main-thread COM apartment or block the UI loop.
+    let _ = std::thread::Builder::new()
+        .name("mcl-reveal-explorer".to_owned())
+        .spawn(move || {
+            if !try_open_folder_and_select_items(&existing) {
+                let raw = format!("/select,\"{}\"", existing[0].display());
+                let _ = std::process::Command::new("explorer").raw_arg(raw).spawn();
+            }
+        });
+}
+
+fn try_open_folder_and_select_items(paths: &[PathBuf]) -> bool {
+    let Some(first) = paths.first() else {
+        return false;
+    };
+    let Some(parent) = first.parent() else {
+        return false;
+    };
+    let same_parent: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| path.parent() == Some(parent))
+        .collect();
+    if same_parent.is_empty() {
+        return false;
+    }
+
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let parent_wide = to_wide(&parent.to_string_lossy());
+        let folder_pidl = ILCreateFromPathW(PCWSTR(parent_wide.as_ptr()));
+        let mut owned_item_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(same_parent.len());
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(same_parent.len());
+
+        let ok = if folder_pidl.is_null() {
+            false
+        } else {
+            for path in same_parent {
+                let wide = to_wide(&path.to_string_lossy());
+                let full_pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if !full_pidl.is_null() {
+                    let child = ILFindLastID(full_pidl.cast_const());
+                    if !child.is_null() {
+                        child_pidls.push(child.cast_const());
+                    }
+                    owned_item_pidls.push(full_pidl);
+                }
+            }
+            if child_pidls.is_empty() {
+                false
+            } else {
+                SHOpenFolderAndSelectItems(folder_pidl.cast_const(), Some(&child_pidls), 0).is_ok()
+            }
+        };
+
+        for pidl in owned_item_pidls {
+            ILFree(Some(pidl.cast_const()));
+        }
+        if !folder_pidl.is_null() {
+            ILFree(Some(folder_pidl.cast_const()));
+        }
+        if com_init.is_ok() {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -1048,6 +1396,72 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
     if pid != std::process::id() {
         return false;
     }
+    pin_hwnd(hwnd, topmost)
+}
+
+/// Positions the custom notification overlay in the bottom-right corner of the
+/// primary work area, pinned topmost without stealing focus from foreground apps.
+pub(crate) fn position_custom_notify_window(
+    window: &gpui::Window,
+    content_width_dips: f32,
+    content_height_dips: f32,
+) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let width = (content_width_dips * scale).round() as i32;
+        let height = (content_height_dips * scale).round() as i32;
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut outer);
+        let _ = GetClientRect(hwnd, &mut client);
+        let frame_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+        let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+        let outer_w = width + frame_w;
+        let outer_h = height + frame_h;
+        let gap = (12.0 * scale).round() as i32;
+        let x = (area.right - outer_w - gap).max(area.left + gap);
+        let y = (area.bottom - outer_h - gap).max(area.top + gap);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            outer_w,
+            outer_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Pin the exact mirror window even if two phones share the same name.
+pub(crate) fn pin_mirror_window(window: &gpui::Window, topmost: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    pin_hwnd(HWND(raw.hwnd.get() as *mut core::ffi::c_void), topmost)
+}
+
+fn pin_hwnd(hwnd: HWND, topmost: bool) -> bool {
     let insert_after = if topmost {
         HWND_TOPMOST
     } else {
@@ -1087,41 +1501,17 @@ unsafe fn show_menu(tray_hwnd: HWND) {
         match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
             CMD_SHOW => show_panel(),
             CMD_QUIT => {
-                crate::QUITTING.store(true, Ordering::SeqCst);
-                QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                if let Some(hwnd) = find_panel_hwnd() {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                let tid = find_panel_thread();
-                if let Some(tid) = tid {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-                }
+                request_app_quit();
             }
             _ => {}
         }
     }
 }
 
-/// The GPUI panel window handle, if it exists right now.
-///
-/// Re-enumerates on every call so a recreated window is always found.
+/// The exact same window is used by the tray thread and the GPUI poller.
 #[must_use]
 pub fn find_panel_hwnd() -> Option<HWND> {
-    PANEL_HWND.store(0, Ordering::SeqCst);
-    unsafe {
-        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
-    }
-    let ptr = PANEL_HWND.load(Ordering::SeqCst);
-    if ptr == 0 {
-        None
-    } else {
-        Some(HWND(ptr as *mut core::ffi::c_void))
-    }
-}
-
-/// The thread id that owns the panel window (the GPUI main thread).
-fn find_panel_thread() -> Option<u32> {
-    find_panel_hwnd().map(|hwnd| unsafe { GetWindowThreadProcessId(hwnd, None) })
+    PANEL_HWND.get().map(|&ptr| HWND(ptr as *mut _))
 }
 
 /// Second-instance path: ask the *resident* instance to open its panel.
@@ -1156,58 +1546,6 @@ unsafe extern "system" fn enumerate_tray_host(hwnd: HWND, _lparam: LPARAM) -> BO
     BOOL(0)
 }
 
-/// Second-instance path: search all processes for the panel and raise it.
-pub fn show_panel_via_existing() {
-    SHOW_ANY.store(true, Ordering::SeqCst);
-    unsafe {
-        let _ = EnumWindows(Some(enumerate_panel), LPARAM(0));
-    }
-    SHOW_ANY.store(false, Ordering::SeqCst);
-}
-
-static SHOW_ANY: AtomicBool = AtomicBool::new(false);
-
-/// EnumWindows callback: match panel class + title (+ this process unless
-/// scanning for a second-instance raise).
-unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-    let mut pid = 0_u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if !SHOW_ANY.load(Ordering::SeqCst) {
-        let Some(target) = MAIN_PID.get() else {
-            return BOOL(1);
-        };
-        if pid != *target {
-            return BOOL(1);
-        }
-    }
-    // Do not match the Win32 window class: that internal name belongs to the
-    // UI framework and can change between versions. The title is ours and the
-    // PID check above keeps the match unique to this app.
-    let mut title = [0_u16; 128];
-    let title_len =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut title) };
-    let title = String::from_utf16_lossy(&title[..title_len.max(0) as usize]);
-    if title != PANEL_TITLE {
-        return BOOL(1);
-    }
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(hwnd, &mut rect);
-    }
-    if (rect.right - rect.left) < 100 {
-        return BOOL(1);
-    }
-    if SHOW_ANY.load(Ordering::SeqCst) {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    } else {
-        PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    }
-    BOOL(0)
-}
-
 /// Writes the embedded icon to the settings directory for LoadImage.
 fn write_icon_file() -> Result<PathBuf, String> {
     const ICON: &[u8] = include_bytes!("../assets/icon.ico");
@@ -1227,6 +1565,26 @@ fn to_wide(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::shell_drag;
+    use super::{build_toast_xml, fit_axis};
+
+    #[test]
+    fn toast_xml_escapes_entities_and_marks_silent_updates() {
+        let initial = build_toast_xml("已接收文件", "a & b  <1>.txt（1.0 KB）", false);
+        assert!(initial.contains("a &amp; b  &lt;1&gt;.txt"));
+        assert!(!initial.contains("<audio"));
+
+        let updated = build_toast_xml("已接收 3 个文件", "a.jpg 等 3 个文件", true);
+        assert!(updated.contains("<audio silent=\"true\"/>"));
+    }
+
+    #[test]
+    fn toolbar_expansion_moves_only_overflow_on_either_monitor() {
+        assert_eq!(fit_axis(100, 468, 0, 1920), 100);
+        assert_eq!(fit_axis(1500, 468, 0, 1920), 1452);
+        assert_eq!(fit_axis(-630, 702, -1920, 0), -702);
+        assert_eq!(fit_axis(0, 702, 0, 640), 0);
+    }
+
     #[test]
     fn desktop_file_not_marquee() {
         assert!(!shell_drag("Progman", "SysListView32", "SysListView32"));

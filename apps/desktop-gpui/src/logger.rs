@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(any(not(windows), test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum log file size before rotating/truncating to half size (2 MiB).
@@ -49,11 +50,7 @@ pub fn write_line_to(path: &Path, level: &str, message: &str) {
         let _ = fs::create_dir_all(parent);
     }
     rotate_if_needed(path, MAX_LOG_BYTES, KEEP_TAIL_BYTES);
-    let ts = format_utc_timestamp(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    );
+    let ts = current_timestamp();
     let clean = message.replace(['\r', '\n'], " ");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "[{ts}] [{level}] {clean}");
@@ -94,7 +91,70 @@ fn rotate_if_needed(path: &Path, max_bytes: u64, keep_tail: usize) {
     let _ = fs::write(path, &bytes[aligned.min(bytes.len())..]);
 }
 
+/// Formats the current wall-clock time in the local timezone with an explicit
+/// offset (`YYYY-MM-DD HH:MM:SS+HH:MM` or `Z` when UTC).
+fn current_timestamp() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        const TIME_ZONE_ID_STANDARD: u32 = 1;
+        const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+        unsafe {
+            let local = GetLocalTime();
+            let mut tzi = TIME_ZONE_INFORMATION::default();
+            let tz_id = GetTimeZoneInformation(&mut tzi);
+            let active_bias = match tz_id {
+                TIME_ZONE_ID_DAYLIGHT => tzi.DaylightBias,
+                TIME_ZONE_ID_STANDARD => tzi.StandardBias,
+                _ => 0,
+            };
+            // Win32 defines Bias as UTC = local + Bias, so UTC+8 is -480.
+            let offset_minutes = -(tzi.Bias.saturating_add(active_bias));
+            format_local_timestamp(
+                local.wYear,
+                local.wMonth,
+                local.wDay,
+                local.wHour,
+                local.wMinute,
+                local.wSecond,
+                offset_minutes,
+            )
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        format_utc_timestamp(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        )
+    }
+}
+
+/// Formats local calendar fields with an explicit UTC offset (`Z` when zero).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_local_timestamp(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    min: u16,
+    sec: u16,
+    offset_minutes: i32,
+) -> String {
+    if offset_minutes == 0 {
+        return format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}Z");
+    }
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.unsigned_abs();
+    let off_h = abs / 60;
+    let off_m = abs % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}{sign}{off_h:02}:{off_m:02}")
+}
+
 /// Formats Unix epoch seconds as `YYYY-MM-DD HH:MM:SSZ` without external datetime crates.
+#[cfg_attr(windows, allow(dead_code))]
 fn format_utc_timestamp(secs: u64) -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
@@ -148,5 +208,21 @@ mod tests {
     fn formats_known_utc_timestamps() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00:00Z");
         assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14 22:13:20Z");
+    }
+
+    #[test]
+    fn formats_local_timestamps_with_explicit_offset() {
+        assert_eq!(
+            format_local_timestamp(2026, 12, 19, 14, 5, 25, 480),
+            "2026-12-19 14:05:25+08:00"
+        );
+        assert_eq!(
+            format_local_timestamp(2026, 12, 19, 6, 5, 25, 0),
+            "2026-12-19 06:05:25Z"
+        );
+        assert_eq!(
+            format_local_timestamp(2026, 12, 19, 1, 30, 0, -300),
+            "2026-12-19 01:30:00-05:00"
+        );
     }
 }

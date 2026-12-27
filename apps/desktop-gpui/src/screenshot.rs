@@ -25,13 +25,15 @@ static NEXT_TAB: AtomicU8 = AtomicU8::new(u8::MAX);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Output file stem per tab, in tab order.
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 9] = [
     "share",
     "clipboard",
     "account",
     "settings",
     "notification-apps",
     "account-dark",
+    "notifications",
+    "notification-settings",
     "send-to",
 ];
 

@@ -28,7 +28,7 @@ use mc_core::notification::{
     encode_subscribe_request, encode_unsubscribe_request, is_package_allowed,
     is_valid_package_name, load_or_init_config, stale_subscribed_packages,
 };
-use mc_discovery::responder::Responder;
+use mc_discovery::responder::{Responder, Visibility};
 use mc_express::live::{ExpressDataServer, StreamEvent, generate_transfer_key};
 use mc_identity::account_pair::AccountPairResponder;
 use mc_identity::cloud_cert::IdentityCertBundle;
@@ -52,7 +52,7 @@ use mc_proto::express_frame::{
     SELECTOR_BYTE_STREAM, SELECTOR_STREAM_SND, StreamRcvBegin, StreamRcvEnd, StreamSend,
 };
 use mc_proto::file_send::{
-    FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
+    FileInfo, FileSendComplete, FileSendProtocol, FileSendRequest, FileSendRequestResponse,
     TYPE_SEND_COMPLETE, TYPE_SEND_COMPLETE_RESPONSE, TYPE_SEND_REQUEST, TYPE_SEND_REQUEST_RESPONSE,
 };
 use mc_proto::hello::Hello;
@@ -242,6 +242,12 @@ pub struct ReceiveOptions<'a> {
     /// Whether to advertise `com.milink.service:NotificationTrans` and subscribe
     /// to lock-screen phone notifications over `00150323` `notifi_trans`.
     pub notification_sync: bool,
+    /// Whether any Xiaomi device on the LAN can discover this computer via
+    /// multicast mDNS and send anonymous file offers. When `false` (default),
+    /// multicast announcements are disabled, mDNS replies are sent unicast only
+    /// to verified same-account peer IPs, and non-same-account inbound `Hello`
+    /// frames are ignored.
+    pub discoverable_by_everyone: bool,
     /// Optional Xiaomi-signed certificate bundle enabling `00 41 0e` advertising
     /// and same-account `AccountPairHandshake` (`trust_level = 10`).
     pub identity_bundle: Option<IdentityCertBundle>,
@@ -292,6 +298,27 @@ pub enum ServiceCommand {
     SetNotificationSources(mc_core::notification::NotificationSources),
     /// Update application filters without restarting unrelated device sessions.
     SetNotificationProfiles(mc_core::notification::NotificationProfiles),
+    /// Updates the destination directory used for incoming file transfers
+    /// without restarting the receiver or dropping active peers.
+    SetInboxDir(PathBuf),
+    /// Enables or disables interactive user approval for incoming file offers.
+    SetTransferApproval {
+        /// When `true`, incoming `FileSendRequest` offers emit
+        /// [`crate::NativeEvent::FileTransferApprovalRequested`] and wait for
+        /// [`ServiceCommand::RespondFileOffer`] instead of auto-accepting.
+        require_approval: bool,
+    },
+    /// Responds to a pending [`crate::NativeEvent::FileTransferApprovalRequested`].
+    RespondFileOffer {
+        /// Correlation ID from the approval request event.
+        offer_id: u64,
+        /// `true` to accept and start receiving; `false` to reject.
+        accept: bool,
+    },
+    /// Adds a verified same-account peer IP to the mDNS responder's unicast
+    /// allowlist (used when `discoverable_by_everyone` is disabled so peers
+    /// found via active mDNS/BLE scans can discover this host).
+    AllowPeerIp(std::net::IpAddr),
 }
 
 /// Default path to the user-editable JSON notification subscription list
@@ -417,6 +444,44 @@ pub fn run_with_stop(
     run_with_stop_and_commands(options, stop, None, on_event)
 }
 
+fn build_receiver_txt_record(
+    options: &ReceiveOptions<'_>,
+    port: u16,
+) -> Result<mc_proto::discovery::TxtRecord, Box<dyn std::error::Error>> {
+    if let Some(template) = options.template {
+        return Ok(super::computer_txt(
+            template,
+            options.identity,
+            options.name,
+            Some(port),
+        )?);
+    }
+    if let Some(bundle) = &options.identity_bundle {
+        let advert = ComputerAdvert::with_account(
+            options.identity,
+            bundle.uid_hash_bytes(),
+            options.name,
+            port,
+        );
+        let device_type = u8::try_from(bundle.device_type)
+            .ok()
+            .filter(|&dt| mc_proto::discovery::is_computer_device_type(dt))
+            .unwrap_or_else(mc_proto::platform::lyra_device_type);
+        return Ok(super::computer_record_with_device_type(
+            &advert,
+            options.identity,
+            options.name,
+            device_type,
+        ));
+    }
+    let advert = ComputerAdvert::without_account(options.identity, options.name, port);
+    Ok(super::computer_record(
+        &advert,
+        options.identity,
+        options.name,
+    ))
+}
+
 /// Runs the independent native Lyra receiver with an explicit stop flag, optional control
 /// command receiver, and optional event callback.
 pub fn run_with_stop_and_commands(
@@ -433,21 +498,18 @@ pub fn run_with_stop_and_commands(
     let socket = UdpSocket::bind(("0.0.0.0", options.port))?;
     socket.set_read_timeout(Some(IDLE_POLL_INTERVAL))?;
     let port = socket.local_addr()?.port();
-    let record = if let Some(template) = options.template {
-        super::computer_txt(template, options.identity, options.name, Some(port))?
-    } else if let Some(bundle) = &options.identity_bundle {
-        let advert = ComputerAdvert::with_account(
-            options.identity,
-            bundle.uid_hash_bytes(),
-            options.name,
-            port,
-        );
-        super::computer_record(&advert, options.identity, options.name)
-    } else {
-        let advert = ComputerAdvert::without_account(options.identity, options.name, port);
-        super::computer_record(&advert, options.identity, options.name)
-    };
+    let record = build_receiver_txt_record(&options, port)?;
     let mut responder = Responder::with_timeout(options.identity, record, MDNS_POLL_TIMEOUT)?;
+    responder.set_visibility(if options.discoverable_by_everyone {
+        Visibility::Everyone
+    } else {
+        Visibility::SameAccountOnly {
+            account_hash: options
+                .identity_bundle
+                .as_ref()
+                .map(IdentityCertBundle::uid_hash_bytes),
+        }
+    });
     if let Err(error) = responder.announce() {
         eprintln!("<- mDNS initial announce warning: {error}");
     }
@@ -458,11 +520,17 @@ pub fn run_with_stop_and_commands(
         .identity_bundle
         .as_ref()
         .map_or("off", |b| b.uid_hash_hex.as_str());
+    let visibility_label = if options.discoverable_by_everyone {
+        "everyone"
+    } else {
+        "same-account-only"
+    };
     println!(
-        "Advertising {:?} ({}, account {}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
+        "Advertising {:?} ({}, account {}, visibility {}); listening on UDP {port} for {peer} (inbox {}, clipboard {})",
         options.name,
         options.identity,
         account_label,
+        visibility_label,
         options.inbox_dir.display(),
         if options.clipboard {
             if options.external_clipboard {
@@ -538,6 +606,7 @@ fn with_effective_name<'a>(options: &'a ReceiveOptions<'_>, name: &'a str) -> Re
         clipboard: options.clipboard,
         external_clipboard: options.external_clipboard,
         notification_sync: options.notification_sync,
+        discoverable_by_everyone: options.discoverable_by_everyone,
         identity_bundle: options.identity_bundle.clone(),
     }
 }
@@ -581,6 +650,8 @@ fn process_command<P: Pasteboard>(
     socket: &UdpSocket,
     now: u32,
     options: &ReceiveOptions<'_>,
+    inbox_dir: &mut PathBuf,
+    require_approval: &mut bool,
     links: &mut HashMap<SocketAddr, Link>,
     trust_state: &mut TrustRuntimeState,
     notif_state: &mut NotificationRuntimeState,
@@ -679,19 +750,44 @@ fn process_command<P: Pasteboard>(
             }
         }
         ServiceCommand::DisconnectMesh => {
-            if notif_state.enabled {
-                if let Some(bundle) = options.identity_bundle.as_ref() {
-                    for session in links.values_mut() {
-                        if session
-                            .mesh
-                            .as_ref()
-                            .is_some_and(|m| m.synced && m.account_peer.is_some())
-                        {
-                            let _ =
-                                session.send_mesh_offline_notify(socket, now, options.name, bundle);
+            if let Some(bundle) = options.identity_bundle.as_ref() {
+                for session in links.values_mut() {
+                    let inbound: Vec<(u64, u64, u64)> = session
+                        .channel_sockets
+                        .iter()
+                        .filter(|ch| {
+                            ch.service_kind != ServiceKind::FileTransfer && ch.logical_tx != 0
+                        })
+                        .map(|ch| (ch.logical_tx, ch.local_seq, ch.peer_seq))
+                        .collect();
+                    for (ch_tx, ch_local, ch_peer) in inbound {
+                        let frame =
+                            mc_proto::announce::build_disconnect_with_seq(ch_tx, ch_local, ch_peer);
+                        if let Ok(dgrams) = session.endpoint.send_datagrams(&frame, now) {
+                            let _ = send(socket, session.remote, dgrams);
+                        }
+                    }
+                    let mesh_ids = session
+                        .mesh
+                        .as_ref()
+                        .filter(|m| m.synced && m.account_peer.is_some())
+                        .map(|m| (m.tx, m.local_seq, u64::from(m.peer_seq)));
+                    if mesh_ids.is_some() {
+                        let _ = session.send_mesh_offline_notify(socket, now, options.name, bundle);
+                    }
+                    if let Some((mesh_tx, mesh_local, mesh_peer)) = mesh_ids
+                        && mesh_tx != 0
+                    {
+                        let frame = mc_proto::announce::build_disconnect_with_seq(
+                            mesh_tx, mesh_local, mesh_peer,
+                        );
+                        if let Ok(dgrams) = session.endpoint.send_datagrams(&frame, now) {
+                            let _ = send(socket, session.remote, dgrams);
                         }
                     }
                 }
+            }
+            if notif_state.enabled {
                 notif_state.state = NotificationSyncState::WaitingMesh;
                 notif_state.next_subscribe_at = None;
                 notif_state.emit_state("", on_event);
@@ -905,6 +1001,50 @@ fn process_command<P: Pasteboard>(
                 notif_state.emit_state(&peer_did, on_event);
             }
         }
+        ServiceCommand::SetInboxDir(next_dir) => {
+            inbox_dir.clone_from(&next_dir);
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch.service_kind == ServiceKind::FileTransfer {
+                        ch.inbox_dir.clone_from(&next_dir);
+                        if let Some(server) = &mut ch.express_server {
+                            server.set_inbox_dir(next_dir.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ServiceCommand::SetTransferApproval {
+            require_approval: next,
+        } => {
+            *require_approval = next;
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch.service_kind == ServiceKind::FileTransfer {
+                        ch.set_require_approval(next);
+                    }
+                }
+            }
+        }
+        ServiceCommand::RespondFileOffer { offer_id, accept } => {
+            for session in links.values_mut() {
+                for ch in &mut session.channel_sockets {
+                    if ch
+                        .pending_file_offer
+                        .as_ref()
+                        .is_some_and(|pending| pending.offer_id == offer_id)
+                    {
+                        if let Err(error) = ch.respond_pending_file_offer(now, accept) {
+                            eprintln!("-> failed to respond to file offer {offer_id}: {error}");
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        ServiceCommand::AllowPeerIp(_) => {
+            // Handled directly on the mDNS Responder in the main loop.
+        }
     }
 }
 
@@ -1032,6 +1172,8 @@ fn query_notification_apps(
         touch_id_available: false,
         inbox_dir: None,
         on_file_received: None,
+        file_router: None,
+        sync_clipboard: false,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {
@@ -1090,6 +1232,9 @@ fn run_receiver<P: Pasteboard>(
 
     let started = Instant::now();
     let mut last_clip_poll = Instant::now();
+    let mut last_clip_poll_err: Option<String> = None;
+    let mut inbox_dir = options.inbox_dir.clone();
+    let mut require_approval = false;
     let mut links: HashMap<SocketAddr, Link> = HashMap::new();
     let mut trust_state = TrustRuntimeState::new(
         options.identity.to_text(),
@@ -1125,11 +1270,26 @@ fn run_receiver<P: Pasteboard>(
         let now = super::link_tick(started);
         if let Some(rx) = commands {
             while let Ok(cmd) = rx.try_recv() {
+                match &cmd {
+                    ServiceCommand::ConnectMesh(peer) => {
+                        if let Some(resp) = responder.as_deref_mut() {
+                            resp.allow_peer_ip(peer.ip());
+                        }
+                    }
+                    ServiceCommand::AllowPeerIp(ip) => {
+                        if let Some(resp) = responder.as_deref_mut() {
+                            resp.allow_peer_ip(*ip);
+                        }
+                    }
+                    _ => {}
+                }
                 process_command(
                     cmd,
                     socket,
                     now,
                     options,
+                    &mut inbox_dir,
+                    &mut require_approval,
                     &mut links,
                     &mut trust_state,
                     &mut notif_state,
@@ -1150,11 +1310,28 @@ fn run_receiver<P: Pasteboard>(
                             && ch.remote.is_some()
                     })
             });
-            if any_clip_ready
-                && let Some(bridge) = clipboard.as_deref_mut()
-                && let Ok(Some(pkt)) = bridge.poll_local()
-            {
-                Some(pkt)
+            if any_clip_ready && let Some(bridge) = clipboard.as_deref_mut() {
+                match bridge.poll_local() {
+                    Ok(Some(pkt)) => {
+                        last_clip_poll_err = None;
+                        Some(pkt)
+                    }
+                    Ok(None) => {
+                        last_clip_poll_err = None;
+                        None
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if last_clip_poll_err.as_deref() != Some(msg.as_str()) {
+                            emit_diagnostic(
+                                on_event,
+                                format!("<- failed to read local clipboard: {msg}"),
+                            );
+                            last_clip_poll_err = Some(msg);
+                        }
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -1299,7 +1476,16 @@ fn run_receiver<P: Pasteboard>(
             ) {
                 eprintln!("-> failed to send deferred mesh SyncFrame to {remote}: {error}");
             }
-            if session.keepalive_enabled && session.last_ping.elapsed() >= MESH_KEEPALIVE_INTERVAL {
+            let active_file_only_link = session.mesh.is_none()
+                && session.outbound_mesh.is_none()
+                && session.channel_sockets.iter().any(|ch| {
+                    ch.service_kind == ServiceKind::FileTransfer
+                        && !ch.active_transfer_streams.is_empty()
+                });
+            if session.keepalive_enabled
+                && !active_file_only_link
+                && session.last_ping.elapsed() >= MESH_KEEPALIVE_INTERVAL
+            {
                 let own = session.endpoint.take_counter();
                 let ping = Endpoint::keepalive_envelope(&Endpoint::build_ping(own));
                 if let Ok(dgrams) = session.endpoint.send_datagrams(&ping, now) {
@@ -1398,7 +1584,7 @@ fn run_receiver<P: Pasteboard>(
                 // long-lived receiver. In particular Windows reports a queued
                 // ICMP port-unreachable as WSAECONNRESET (10054) on the next
                 // recv_from of a UDP socket after sending to a retired peer.
-                if !udp_recv_error_is_benign(&error) {
+                if !crate::udp_recv_error_is_benign(&error) {
                     eprintln!("<- UDP receive error (receiver keeps listening): {error}");
                     // Avoid spinning on a persistent socket failure.
                     std::thread::sleep(Duration::from_millis(50));
@@ -1416,6 +1602,22 @@ fn run_receiver<P: Pasteboard>(
         let now = super::link_tick(started);
 
         if let Some((mut endpoint, hello)) = incoming_hello(datagram, now) {
+            let same_account = options.identity_bundle.as_ref().is_some_and(|bundle| {
+                hello
+                    .device
+                    .account_hash
+                    .eq_ignore_ascii_case(&bundle.uid_hash_hex)
+            });
+            if !options.discoverable_by_everyone && !same_account {
+                println!(
+                    "<- ignored non-same-account hello from {from} (id {}, account {}, visibility same-account-only)",
+                    hello.device.device_id, hello.device.account_hash
+                );
+                continue;
+            }
+            if same_account && let Some(resp) = responder.as_deref_mut() {
+                resp.allow_peer_ip(from.ip());
+            }
             summary.greeted += 1;
             println!(
                 "<- phone initiated hello from {from} (id {}, account {})",
@@ -1425,17 +1627,14 @@ fn run_receiver<P: Pasteboard>(
                 .identity_bundle
                 .as_ref()
                 .map_or("0000", |b| b.uid_hash_hex.as_str());
-            let same_account = options.identity_bundle.as_ref().is_some_and(|bundle| {
-                hello
-                    .device
-                    .account_hash
-                    .eq_ignore_ascii_case(&bundle.uid_hash_hex)
-            });
             if let Some(cb) = on_event {
                 cb(crate::NativeEvent::PeerConnected {
                     peer_did: hello.device.device_id.clone(),
                     peer_addr: from.to_string(),
                     same_account,
+                    device_type: u8::try_from(hello.device.device_type)
+                        .ok()
+                        .filter(|&dt| dt != 0),
                 });
             }
             let response = HelloRole::Responder.build_for_bundle(
@@ -1498,7 +1697,7 @@ fn run_receiver<P: Pasteboard>(
                 now,
                 local_name: options.name,
                 offer_mode: options.offer_mode,
-                inbox_dir: &options.inbox_dir,
+                inbox_dir: &inbox_dir,
                 synergy_staging_dir: None,
                 auto_accept: options.auto_accept,
                 identity_bundle: options.identity_bundle.as_ref(),
@@ -1518,6 +1717,11 @@ fn run_receiver<P: Pasteboard>(
                         message_error = Some(error);
                         break;
                     }
+                }
+            }
+            for ch in &mut session.channel_sockets {
+                if ch.service_kind == ServiceKind::FileTransfer {
+                    ch.set_require_approval(require_approval);
                 }
             }
             if let Some(error) = message_error {
@@ -1723,27 +1927,137 @@ fn has_synced_mesh_elsewhere(links: &HashMap<SocketAddr, Link>, remote: SocketAd
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingFilePolicy {
+    Disabled,
+    Reject,
+    AutoAccept,
+    RequireApproval,
+}
+
+impl IncomingFilePolicy {
+    const fn from_flags(receive_files: bool, auto_accept: bool, require_approval: bool) -> Self {
+        if !receive_files {
+            Self::Disabled
+        } else if !auto_accept {
+            Self::Reject
+        } else if require_approval {
+            Self::RequireApproval
+        } else {
+            Self::AutoAccept
+        }
+    }
+
+    const fn accepts_express_handshake(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 struct ChannelSocket {
     socket: UdpSocket,
     endpoint: Endpoint,
     transport_key: RecordKey,
     remote: Option<SocketAddr>,
     service_kind: ServiceKind,
+    logical_tx: u64,
+    local_seq: u64,
+    peer_seq: u64,
     negotiated: bool,
     pending_handshake_at: Option<Instant>,
     peer_mtu: usize,
-    receive_files: bool,
-    auto_accept: bool,
+    file_policy: IncomingFilePolicy,
+    pending_file_offer: Option<PendingFileOffer>,
     inbox_dir: PathBuf,
     reassembler: FragmentReassembler,
     byte_stream: ByteStreamReassembler,
+    /// Sequence number shared by every outbound `MiExpress` control reply on
+    /// this channel, including `ByteStream`, `StreamRcvBegin` and `StreamRcvEnd`.
+    next_control_serial: i32,
     express_server: Option<ExpressDataServer>,
     received_files: Vec<ReceivedFile>,
     completed_tasks: usize,
+    /// The accepted `FileSendRequest` manifest. It is an advisory identity map
+    /// used to recognize retries, never a whitelist: some phone builds expose
+    /// different names or sizes in the manifest and the actual stream.
+    transfer_manifest: Option<IncomingTransfer>,
+    /// Active stream id -> matching manifest entry, when one was recognized.
+    active_transfer_streams: HashMap<i32, Option<usize>>,
+    /// Stream ids already published for the current task, including streams
+    /// whose manifest metadata could not be matched.
+    completed_transfer_streams: HashMap<i32, Option<usize>>,
     trust_session: Option<TrustChannelSession>,
     hardware_inbox: std::collections::VecDeque<Vec<u8>>,
     synergy_incoming: HashMap<i32, SynergyIncomingStream>,
     synergy_events: std::collections::VecDeque<SynergyEvent>,
+}
+
+struct PendingFileOffer {
+    offer_id: u64,
+    peer: SocketAddr,
+    request: FileSendRequest,
+}
+
+static NEXT_FILE_OFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct IncomingTransfer {
+    task_id: String,
+    files: Vec<FileInfo>,
+    saved: Vec<bool>,
+}
+
+impl IncomingTransfer {
+    fn new(task_id: String, files: Vec<FileInfo>) -> Self {
+        let saved = vec![false; files.len()];
+        Self {
+            task_id,
+            files,
+            saved,
+        }
+    }
+
+    /// Finds the best manifest entry a `TlvStreamSnd` belongs to.
+    ///
+    /// Exact identity is preferred, but metadata differences are common for
+    /// document providers (for example a manifest size of zero while the
+    /// stream carries the real size). Those are only weaker matching signals,
+    /// not reasons to reject a valid transfer.
+    fn match_stream(&self, send: &StreamSend) -> Option<usize> {
+        let same_size = |file: &FileInfo| {
+            send.content_length < 0 || i64::try_from(file.size).ok() == Some(send.content_length)
+        };
+        let same_id = |file: &FileInfo| !send.extra.is_empty() && file.id == send.extra;
+        let same_name = |file: &FileInfo| same_filename(&file.name, &send.filename);
+        let choose = |predicate: &dyn Fn(&FileInfo) -> bool| {
+            let mut saved = None;
+            for (index, file) in self.files.iter().enumerate() {
+                if predicate(file) {
+                    if !self.saved[index] {
+                        return Some(index);
+                    }
+                    saved.get_or_insert(index);
+                }
+            }
+            saved
+        };
+
+        choose(&|file| same_id(file) && same_size(file))
+            .or_else(|| choose(&|file| same_name(file) && same_size(file)))
+            .or_else(|| choose(&same_id))
+            .or_else(|| choose(&same_name))
+    }
+}
+
+fn same_filename(left: &str, right: &str) -> bool {
+    fn basename(raw: &str) -> &str {
+        raw.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(raw)
+            .trim()
+    }
+
+    let left = basename(left);
+    let right = basename(right);
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
 }
 
 struct InboundContext<'a> {
@@ -1932,6 +2246,24 @@ impl ChannelSocket {
             for event in events {
                 activity = true;
                 match event {
+                    StreamEvent::Progress {
+                        stream_id,
+                        filename,
+                        received_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    } => {
+                        if let Some(cb) = on_event {
+                            cb(crate::NativeEvent::FileTransferProgress {
+                                transfer_id: format!("rx-{stream_id}"),
+                                direction: "receive".to_owned(),
+                                filename,
+                                transferred_bytes: received_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            });
+                        }
+                    }
                     StreamEvent::Completed {
                         stream_id,
                         path,
@@ -1939,17 +2271,69 @@ impl ChannelSocket {
                         sha256,
                         reused,
                     } => {
-                        let end = StreamRcvEnd {
-                            stream_id,
-                            result: 1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
-                        if !reused {
+                        let manifest_index = self
+                            .active_transfer_streams
+                            .remove(&stream_id)
+                            .flatten()
+                            .or_else(|| {
+                                self.completed_transfer_streams
+                                    .get(&stream_id)
+                                    .copied()
+                                    .flatten()
+                            });
+                        self.completed_transfer_streams
+                            .insert(stream_id, manifest_index);
+                        let duplicate = manifest_index.is_some_and(|index| {
+                            self.transfer_manifest.as_mut().is_some_and(|manifest| {
+                                let was_saved = manifest.saved[index];
+                                manifest.saved[index] = true;
+                                was_saved
+                            })
+                        });
+                        if reused {
+                            println!("<= already saved {}", path.display());
+                        } else if duplicate {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => println!(
+                                    "<= discarded duplicate retry {} for manifest entry {}",
+                                    path.display(),
+                                    manifest_index.unwrap_or_default()
+                                ),
+                                Err(error) => eprintln!(
+                                    "<- failed to discard duplicate retry {}: {error}",
+                                    path.display()
+                                ),
+                            }
+                        } else {
                             println!(
                                 "<= saved {} ({bytes} bytes, sha256 {})",
                                 path.display(),
                                 hex_digest(&sha256)
                             );
+                        }
+                        if let Some(index) = manifest_index {
+                            let superseded: Vec<i32> = self
+                                .active_transfer_streams
+                                .iter()
+                                .filter_map(|(&other_stream, other_index)| {
+                                    (*other_index == Some(index)).then_some(other_stream)
+                                })
+                                .collect();
+                            for other_stream in superseded {
+                                self.active_transfer_streams.remove(&other_stream);
+                                self.completed_transfer_streams
+                                    .insert(other_stream, Some(index));
+                                if let Some(server) = &self.express_server {
+                                    let _ = server.cancel_receive(other_stream);
+                                }
+                                self.send_stream_rcv_end(peer, now, other_stream, 1)?;
+                                println!(
+                                    "-> superseded retry stream {other_stream} with saved manifest entry {index}"
+                                );
+                            }
+                        }
+                        self.send_stream_rcv_end(peer, now, stream_id, 1)?;
+                        if !duplicate && !reused {
                             self.received_files.push(ReceivedFile {
                                 stream_id,
                                 path,
@@ -1959,15 +2343,12 @@ impl ChannelSocket {
                         }
                     }
                     StreamEvent::Failed { stream_id, error } => {
+                        self.active_transfer_streams.remove(&stream_id);
                         eprintln!("<- express stream {stream_id} failed: {error}");
                         if let Some(cb) = on_event {
                             cb(crate::NativeEvent::FileReceiveFailed { stream_id, error });
                         }
-                        let end = StreamRcvEnd {
-                            stream_id,
-                            result: -1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, stream_id, -1)?;
                     }
                 }
             }
@@ -2052,7 +2433,9 @@ impl ChannelSocket {
             )?;
             println!("-> channel negotiation response ({} bytes)", reply.len());
 
-            if self.receive_files && self.service_kind == ServiceKind::FileTransfer {
+            if self.file_policy.accepts_express_handshake()
+                && self.service_kind == ServiceKind::FileTransfer
+            {
                 // Give the peer's callback thread a brief window to install SetSocketPacket
                 // before sending the first encrypted 81 04 Express handshake.
                 self.pending_handshake_at = Some(Instant::now() + Duration::from_millis(60));
@@ -2114,7 +2497,7 @@ impl ChannelSocket {
                         self.hardware_inbox.push_back(express_bytes);
                     }
                 } else {
-                    self.handle_express_control(peer, now, &express_bytes, on_event)?;
+                    self.handle_express_control(peer, peer_did, now, &express_bytes, on_event)?;
                 }
             }
             ChannelPayload::StreamEvent {
@@ -2270,9 +2653,11 @@ impl ChannelSocket {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_express_control(
         &mut self,
         peer: SocketAddr,
+        peer_did: &str,
         now: u32,
         bytes: &[u8],
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
@@ -2288,11 +2673,26 @@ impl ChannelSocket {
             SELECTOR_BYTE_STREAM => {
                 let chunk = ByteStreamChunk::decode(frame)?;
                 if let Some((sn, assembled)) = self.byte_stream.push(&chunk)? {
-                    self.handle_file_protocol(peer, now, sn, &assembled)?;
+                    self.handle_file_protocol(peer, peer_did, now, sn, &assembled, on_event)?;
                 }
             }
             SELECTOR_STREAM_SND => {
                 let send = StreamSend::decode(frame)?;
+                if self.pending_file_offer.is_some()
+                    || matches!(
+                        self.file_policy,
+                        IncomingFilePolicy::Reject | IncomingFilePolicy::Disabled
+                    )
+                    || (self.file_policy == IncomingFilePolicy::RequireApproval
+                        && self
+                            .transfer_manifest
+                            .as_ref()
+                            .and_then(|m| m.match_stream(&send))
+                            .is_none())
+                {
+                    self.send_stream_rcv_end(peer, now, send.stream_id, -1)?;
+                    return Ok(());
+                }
                 let filename = if send.filename.is_empty() {
                     send.mime_type.as_str()
                 } else {
@@ -2302,8 +2702,62 @@ impl ChannelSocket {
                     "<- express stream {} ({:?}, {} bytes, mime {:?})",
                     send.stream_id, filename, send.content_length, send.mime_type
                 );
+                if self
+                    .completed_transfer_streams
+                    .contains_key(&send.stream_id)
+                {
+                    println!(
+                        "<- duplicate completed express stream {}; re-acknowledging",
+                        send.stream_id
+                    );
+                    self.send_stream_rcv_end(peer, now, send.stream_id, 1)?;
+                    return Ok(());
+                }
+                let manifest_index = match self.transfer_manifest.as_ref() {
+                    None => None,
+                    Some(manifest) => match manifest.match_stream(&send) {
+                        None => {
+                            eprintln!(
+                                "<- express stream {} metadata differs from the accepted manifest; continuing",
+                                send.stream_id
+                            );
+                            None
+                        }
+                        Some(index) if manifest.saved[index] => {
+                            // A sender retry after a lost StreamRcvEnd still
+                            // expects the normal Begin -> data -> End exchange.
+                            // Receive it through the normal path and discard
+                            // the duplicate once its bytes are complete.
+                            println!(
+                                "<- retry express stream {} for already-saved manifest entry {index}; receiving duplicate",
+                                send.stream_id
+                            );
+                            Some(index)
+                        }
+                        Some(index) => Some(index),
+                    },
+                };
+                if let Some(&active_index) = self.active_transfer_streams.get(&send.stream_id) {
+                    if let (Some(active_index), Some(index)) = (active_index, manifest_index)
+                        && active_index != index
+                    {
+                        eprintln!(
+                            "<- express stream {} reused for a different manifest entry",
+                            send.stream_id
+                        );
+                        self.send_stream_rcv_end(peer, now, send.stream_id, -1)?;
+                        return Ok(());
+                    }
+                    // Duplicate announcement of the stream we are already
+                    // receiving: repeat RcvBegin idempotently.
+                    self.send_stream_rcv_begin(peer, now, send.stream_id, 2)?;
+                    return Ok(());
+                }
                 if let Some(server) = &self.express_server {
-                    if let Err(error) = server.start_receive(send.stream_id, filename) {
+                    let expected_bytes = u64::try_from(send.content_length).unwrap_or(0);
+                    if let Err(error) =
+                        server.start_receive_with_size(send.stream_id, filename, expected_bytes)
+                    {
                         eprintln!(
                             "<- failed to start express receive stream {}: {error}",
                             send.stream_id
@@ -2314,18 +2768,12 @@ impl ChannelSocket {
                                 error: error.to_string(),
                             });
                         }
-                        let end = StreamRcvEnd {
-                            stream_id: send.stream_id,
-                            result: -1,
-                        };
-                        self.send_express_frame(peer, now, &end.encode())?;
+                        self.send_stream_rcv_end(peer, now, send.stream_id, -1)?;
                         return Ok(());
                     }
-                    let begin = StreamRcvBegin {
-                        stream_id: send.stream_id,
-                        mode: 2,
-                    };
-                    self.send_express_frame(peer, now, &begin.encode())?;
+                    self.active_transfer_streams
+                        .insert(send.stream_id, manifest_index);
+                    self.send_stream_rcv_begin(peer, now, send.stream_id, 2)?;
                 }
             }
             other => {
@@ -2515,12 +2963,149 @@ impl ChannelSocket {
         self.send_channel_frame(peer, now, &cf)
     }
 
-    fn handle_file_protocol(
+    fn accept_file_request(
         &mut self,
         peer: SocketAddr,
         now: u32,
-        sn: i32,
+        request: &FileSendRequest,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Remember the accepted manifest. Later StreamSnd frames are matched
+        // against it so a retried announcement of an already-saved file is
+        // acknowledged, not published again as `filename (1)`.
+        let same_task = !request.task_id.is_empty()
+            && self
+                .transfer_manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.task_id == request.task_id);
+        if !same_task {
+            self.active_transfer_streams.clear();
+            self.completed_transfer_streams.clear();
+            self.transfer_manifest = Some(IncomingTransfer::new(
+                request.task_id.clone(),
+                request.files.clone(),
+            ));
+        }
+        println!("-> accepting file offer (version {})", request.version);
+        let reply =
+            FileSendRequestResponse::accept_with_task(request.version, request.task_id.clone())
+                .encode_envelope();
+        self.send_file_protocol_response(peer, now, &reply)
+    }
+
+    fn respond_pending_file_offer(
+        &mut self,
+        now: u32,
+        accept: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(pending) = self.pending_file_offer.take() else {
+            return Ok(());
+        };
+        if accept {
+            self.accept_file_request(pending.peer, now, &pending.request)
+        } else {
+            println!(
+                "-> rejecting file offer {} (declined by user)",
+                pending.offer_id
+            );
+            let reply =
+                FileSendRequestResponse::reject(pending.request.version, 1).encode_envelope();
+            self.send_file_protocol_response(pending.peer, now, &reply)
+        }
+    }
+
+    fn set_require_approval(&mut self, require: bool) {
+        if matches!(
+            self.file_policy,
+            IncomingFilePolicy::AutoAccept | IncomingFilePolicy::RequireApproval
+        ) {
+            self.file_policy = if require {
+                IncomingFilePolicy::RequireApproval
+            } else {
+                IncomingFilePolicy::AutoAccept
+            };
+        }
+    }
+
+    fn handle_file_send_request(
+        &mut self,
+        peer: SocketAddr,
+        peer_did: &str,
+        now: u32,
+        request: FileSendRequest,
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let names: Vec<String> = request
+            .files
+            .iter()
+            .map(|file| format!("{} ({} B)", file.name, file.size))
+            .collect();
+        println!(
+            "<- file offer from {:?} (task {}): {}",
+            request.device_name,
+            request.task_id,
+            names.join(", ")
+        );
+        if let Some(pending) = &self.pending_file_offer {
+            if pending.request.task_id != request.task_id {
+                let reply = FileSendRequestResponse::reject(request.version, 1).encode_envelope();
+                self.send_file_protocol_response(peer, now, &reply)?;
+            }
+            return Ok(());
+        }
+        if self.file_policy == IncomingFilePolicy::RequireApproval
+            && let Some(cb) = on_event
+        {
+            let offer_id = NEXT_FILE_OFFER_ID.fetch_add(1, Ordering::Relaxed);
+            let file_count = request.files.len().max(1);
+            let total_bytes: u64 = request
+                .files
+                .iter()
+                .fold(0_u64, |acc, f| acc.saturating_add(f.size));
+            let first_name = request
+                .files
+                .first()
+                .map(|f| f.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("文件");
+            let summary = if request.files.len() > 1 {
+                format!("{first_name} 等 {} 个文件", request.files.len())
+            } else {
+                first_name.to_owned()
+            };
+            let sender_name = request.device_name.trim().to_owned();
+            self.pending_file_offer = Some(PendingFileOffer {
+                offer_id,
+                peer,
+                request,
+            });
+            cb(crate::NativeEvent::FileTransferApprovalRequested {
+                offer_id,
+                peer_did: peer_did.to_owned(),
+                sender_name,
+                file_count,
+                total_bytes,
+                summary,
+            });
+            return Ok(());
+        }
+        if self.file_policy == IncomingFilePolicy::AutoAccept {
+            self.accept_file_request(peer, now, &request)?;
+        } else {
+            println!("-> rejecting file offer (auto_accept disabled)");
+            let reply = FileSendRequestResponse::reject(request.version, 1).encode_envelope();
+            self.send_file_protocol_response(peer, now, &reply)?;
+        }
+        Ok(())
+    }
+
+    fn handle_file_protocol(
+        &mut self,
+        peer: SocketAddr,
+        peer_did: &str,
+        now: u32,
+        _sn: i32,
         bytes: &[u8],
+        on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let protocol = match FileSendProtocol::decode(bytes) {
             Ok(protocol) => protocol,
@@ -2535,27 +3120,7 @@ impl ChannelSocket {
         match protocol.msg_type {
             TYPE_SEND_REQUEST => {
                 let request = FileSendRequest::decode(&protocol.data)?;
-                let names: Vec<String> = request
-                    .files
-                    .iter()
-                    .map(|file| format!("{} ({} B)", file.name, file.size))
-                    .collect();
-                println!(
-                    "<- file offer from {:?} (task {}): {}",
-                    request.device_name,
-                    request.task_id,
-                    names.join(", ")
-                );
-                let reply = if self.auto_accept {
-                    println!("-> accepting file offer (version {})", request.version);
-                    FileSendRequestResponse::accept(request.version).encode_envelope()
-                } else {
-                    println!("-> rejecting file offer (auto_accept disabled)");
-                    FileSendRequestResponse::reject(request.version, 1).encode_envelope()
-                };
-                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
-                    self.send_express_frame(peer, now, &chunk_frame)?;
-                }
+                self.handle_file_send_request(peer, peer_did, now, request, on_event)?;
             }
             TYPE_SEND_COMPLETE => {
                 let complete = FileSendComplete::decode(&protocol.data)?;
@@ -2568,8 +3133,9 @@ impl ChannelSocket {
                     task_id: String::new(),
                 }
                 .encode_response();
-                for chunk_frame in ByteStreamChunk::encode_all(sn, &reply) {
-                    self.send_express_frame(peer, now, &chunk_frame)?;
+                self.send_file_protocol_response(peer, now, &reply)?;
+                if self.file_policy == IncomingFilePolicy::RequireApproval {
+                    self.transfer_manifest = None;
                 }
                 self.completed_tasks += 1;
             }
@@ -2592,6 +3158,67 @@ impl ChannelSocket {
             }
         }
         Ok(())
+    }
+
+    fn send_file_protocol_response(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        reply: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sn = self.next_control_serial();
+        println!(
+            "-> express byte response serial {sn} ({} bytes)",
+            reply.len()
+        );
+        for chunk_frame in ByteStreamChunk::encode_all(sn, reply) {
+            self.send_express_frame(peer, now, &chunk_frame)?;
+        }
+        Ok(())
+    }
+
+    fn next_control_serial(&mut self) -> i32 {
+        let serial = self.next_control_serial;
+        self.next_control_serial = self.next_control_serial.wrapping_add(1);
+        serial
+    }
+
+    fn send_stream_rcv_begin(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        stream_id: i32,
+        mode: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let begin = StreamRcvBegin {
+            serial: self.next_control_serial(),
+            stream_id,
+            mode,
+        };
+        println!(
+            "-> stream receive begin serial {}, stream {}, mode {}",
+            begin.serial, begin.stream_id, begin.mode
+        );
+        self.send_express_frame(peer, now, &begin.encode())
+    }
+
+    fn send_stream_rcv_end(
+        &mut self,
+        peer: SocketAddr,
+        now: u32,
+        stream_id: i32,
+        result: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let end = StreamRcvEnd {
+            serial: self.next_control_serial(),
+            stream_id,
+            result,
+        };
+        println!(
+            "-> stream receive end serial {}, stream {}, result {}",
+            end.serial, end.stream_id, end.result
+        );
+        self.send_express_frame(peer, now, &end.encode())
     }
 
     fn send_channel_frame(
@@ -2834,30 +3461,46 @@ impl Link {
             && mesh.synced
             && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
         {
-            let payload = encode_message_center_clipboard(mesh.mc_seq, &msg);
-            mesh.mc_seq = mesh.mc_seq.wrapping_add(1) & 0x0f;
+            // Match the phone's UniClip wire shape: the MessageCenter topic
+            // item sequence is the same 7-bit sequence already encoded in
+            // `base[0] >> 1`, not the unrelated notification mesh counter.
+            let payload = encode_message_center_clipboard(msg.version & 0x0f, &msg);
             let mut body = vec![mesh.peer_seq, 1];
-            if let Ok(sealed) = mesh.key.seal(&payload) {
-                body.extend_from_slice(&sealed);
-                let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
-                match self.endpoint.send_datagrams(&packet, now) {
-                    Ok(dgrams) => match send(socket, self.remote, dgrams) {
-                        Ok(()) => {
-                            if let Some(cb) = on_event {
-                                cb(crate::NativeEvent::ClipboardSent {
-                                    sequence: pkt.sequence,
-                                    channel: "mesh".to_owned(),
-                                    preview: preview.clone(),
-                                });
+            match mesh.key.seal(&payload) {
+                Ok(sealed) => {
+                    body.extend_from_slice(&sealed);
+                    let packet = Envelope::new(KIND_ENCRYPTED, body).to_vec();
+                    match self.endpoint.send_datagrams(&packet, now) {
+                        Ok(dgrams) => match send(socket, self.remote, dgrams) {
+                            Ok(()) => {
+                                if let Some(cb) = on_event {
+                                    cb(crate::NativeEvent::ClipboardSent {
+                                        sequence: pkt.sequence,
+                                        channel: "mesh".to_owned(),
+                                        preview: preview.clone(),
+                                    });
+                                }
                             }
-                        }
+                            Err(error) => {
+                                emit_diagnostic(
+                                    on_event,
+                                    format!("-> failed to push mesh clipboard update: {error}"),
+                                );
+                            }
+                        },
                         Err(error) => {
-                            eprintln!("-> failed to push mesh clipboard update: {error}");
+                            emit_diagnostic(
+                                on_event,
+                                format!("-> failed to segment mesh clipboard update: {error}"),
+                            );
                         }
-                    },
-                    Err(error) => {
-                        eprintln!("-> failed to segment mesh clipboard update: {error}");
                     }
+                }
+                Err(error) => {
+                    emit_diagnostic(
+                        on_event,
+                        format!("-> failed to seal mesh clipboard update: {error}"),
+                    );
                 }
             }
         }
@@ -2877,7 +3520,10 @@ impl Link {
                         }
                     }
                     Err(error) => {
-                        eprintln!("-> failed to push local clipboard update: {error}");
+                        emit_diagnostic(
+                            on_event,
+                            format!("-> failed to push local clipboard update: {error}"),
+                        );
                     }
                 }
             }
@@ -3368,8 +4014,16 @@ impl Link {
         };
         let module_id = plain.first().copied().unwrap_or(0xff);
         if module_id == MODULE_ID_MESSAGE_CENTER {
-            if let Ok(items) = decode_topics(&plain) {
-                self.handle_message_center(items, ctx, notif_state, clipboard);
+            match decode_topics(&plain) {
+                Ok(items) => {
+                    self.handle_message_center(items, ctx, notif_state, clipboard);
+                }
+                Err(error) => {
+                    emit_diagnostic(
+                        ctx.on_event,
+                        format!("<- mesh 00150323 MessageCenter decode error: {error}"),
+                    );
+                }
             }
         } else if module_id == 0 {
             self.handle_mesh_sync(&plain, ctx, notif_state)?;
@@ -3394,20 +4048,36 @@ impl Link {
         let mut clipboard_ref = clipboard;
         let mut pending_notif_payloads: Vec<Vec<u8>> = Vec::new();
         for item in items {
-            if (item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
-                || item.topic_name == CLIPBOARD_TOPIC_NAME)
-                && let Ok(clip) = BroadcastMessage::decode(&item.base, &item.extend)
-                && let Some(bridge) = clipboard_ref.as_deref_mut()
+            if item.static_topic_id == Some(STATIC_TOPIC_ID_CLIPBOARD)
+                || item.topic_name == CLIPBOARD_TOPIC_NAME
             {
-                let (base, extend) = clip.encode();
-                let pkt = ClipPacket {
-                    sequence: u64::from(item.seq),
-                    source_did: self.peer_did.clone(),
-                    base,
-                    extend,
-                    full_text: None,
+                let clip = match BroadcastMessage::decode(&item.base, &item.extend) {
+                    Ok(clip) => clip,
+                    Err(error) => {
+                        emit_diagnostic(
+                            on_event,
+                            format!(
+                                "<- clipboard broadcast decode failed from {} (seq={}, base={}B, extend={}B): {error}",
+                                self.peer_did,
+                                item.seq,
+                                item.base.len(),
+                                item.extend.len()
+                            ),
+                        );
+                        continue;
+                    }
                 };
-                apply_incoming_clipboard(bridge, &pkt, on_event);
+                if let Some(bridge) = clipboard_ref.as_deref_mut() {
+                    let (base, extend) = clip.encode();
+                    let pkt = ClipPacket {
+                        sequence: u64::from(item.seq),
+                        source_did: self.peer_did.clone(),
+                        base,
+                        extend,
+                        full_text: None,
+                    };
+                    apply_incoming_clipboard(bridge, &pkt, on_event);
+                }
             } else if notif_state.allows(&self.peer_did)
                 && self
                     .mesh
@@ -3655,13 +4325,13 @@ impl Link {
                 self.keepalive_enabled = false;
             }
             println!(
-                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT): cleared 00150323 mesh on {}",
-                self.remote
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, reason={:?}): cleared 00150323 mesh on {}",
+                frame.close_reason, self.remote
             );
         } else {
             println!(
-                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, seq={}, dest={}): ignored non-mesh disconnect on {}",
-                frame.sequence, frame.dest_sequence, self.remote
+                "<- kind 17 category=4 (LOGI_CONN_DISCONNECT, seq={}, dest={}, reason={:?}): ignored non-mesh disconnect on {}",
+                frame.sequence, frame.dest_sequence, frame.close_reason, self.remote
             );
         }
     }
@@ -3710,6 +4380,18 @@ impl Link {
         }
         if let Some(body) = &frame.protected_body {
             println!("<- kind 17 protected body, {} bytes", body.len());
+        } else if frame.category == 5 && !frame.services.is_empty() {
+            let meta: Vec<(u64, u64, usize)> = frame
+                .services
+                .iter()
+                .map(|s| (s.medium, s.capability, s.cache.len()))
+                .collect();
+            println!(
+                "<- kind 17 category={} seq={} services={:?} meta={meta:?}",
+                frame.category,
+                frame.sequence,
+                frame.names()
+            );
         } else {
             println!(
                 "<- kind 17 category={} services={:?}",
@@ -3767,6 +4449,9 @@ impl Link {
                 peer_did: self.peer_did.clone(),
                 peer_addr: self.remote.to_string(),
                 same_account: true,
+                device_type: u8::try_from(peer_hello.device.device_type)
+                    .ok()
+                    .filter(|&dt| dt != 0),
             });
         }
         let tx = super::native_send::random_tx_id()?;
@@ -3887,32 +4572,88 @@ impl Link {
                     responder,
                 },
                 _,
-                Some(AccountPairMessage::ClientFinished { encrypted_cred, .. }),
+                Some(AccountPairMessage::ClientFinished {
+                    encrypted_cred,
+                    private_data,
+                }),
             ) if expected == transaction && frame.category == 6 => {
                 match responder.finish_client_finished(encrypted_cred) {
                     Ok((session_proof, key, peer_did)) => {
                         println!(
-                            "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did})"
+                            "<- same-account mutual auth succeeded (trust_level = 10, peer did {peer_did}, private_data={} B)",
+                            private_data.len()
                         );
-                        (
-                            OfferStage::Protected {
-                                account_peer: DidShort::parse(&self.peer_did).ok(),
+                        let finished = announce::build_account_server_finished_with_seq(
+                            &session_proof,
+                            transaction,
+                            local_seq,
+                            u64::from(peer_seq),
+                        );
+                        send(
+                            socket,
+                            self.remote,
+                            self.endpoint.send_datagrams(&finished, now)?,
+                        )?;
+                        println!("-> account pair server finished ({} bytes)", finished.len());
+
+                        let mut resolved_service = service;
+                        let mut response_sent = false;
+                        let mut port_request = None;
+                        if !private_data.is_empty()
+                            && matches!(mode, OfferMode::ConfirmLink | OfferMode::ReceiveFiles)
+                            && let ProtectedFrame::Request(request, req_service) =
+                                inspect_protected(&key, private_data, false)
+                        {
+                            resolved_service = req_service;
+                            port_request = inspect_port_request(&request.private_data);
+                            let response = key.seal(&logical::connection_response(0, &[]))?;
+                            let reply = announce::wrap_protected_with_seq(
                                 transaction,
-                                local_seq,
-                                peer_seq,
-                                service,
-                                key: Box::new(key),
-                                response_sent: false,
-                                port_request: None,
-                            },
-                            "account pair server finished",
-                            announce::build_account_server_finished_with_seq(
-                                &session_proof,
-                                transaction,
+                                &response,
                                 local_seq,
                                 u64::from(peer_seq),
-                            ),
-                        )
+                            );
+                            send(
+                                socket,
+                                self.remote,
+                                self.endpoint.send_datagrams(&reply, now)?,
+                            )?;
+                            response_sent = true;
+                            println!(
+                                "-> protected logical connection response for inline QuickConnect ({} bytes, local_seq={local_seq}, peer_seq={peer_seq})",
+                                reply.len()
+                            );
+                            if resolved_service == ServiceKind::Mesh {
+                                self.mesh = Some(MeshChannel {
+                                    app_query: None,
+                                    subscription: Subscription::default(),
+                                    notifications_denied: false,
+                                    reactive_unsub_sent: HashSet::new(),
+                                    tx: transaction,
+                                    local_seq,
+                                    peer_seq,
+                                    mc_seq: 1,
+                                    key: Box::new(key),
+                                    account_peer: DidShort::parse(&self.peer_did).ok(),
+                                    synced: false,
+                                    pending_sync: None,
+                                });
+                                self.offer = OfferStage::Idle;
+                                return Ok(());
+                            }
+                        }
+
+                        self.offer = OfferStage::Protected {
+                            account_peer: DidShort::parse(&self.peer_did).ok(),
+                            transaction,
+                            local_seq,
+                            peer_seq,
+                            service: resolved_service,
+                            key: Box::new(key),
+                            response_sent,
+                            port_request,
+                        };
+                        return Ok(());
                     }
                     Err(error) => {
                         eprintln!("<- account pair verification failed: {error}");
@@ -4116,7 +4857,7 @@ impl Link {
                         } else {
                             inbox_dir
                         };
-                        let (channel_socket, reply) = open_channel_socket(
+                        let (mut channel_socket, reply) = open_channel_socket(
                             &key,
                             &request,
                             peer_seq,
@@ -4126,6 +4867,9 @@ impl Link {
                             channel_inbox_dir.to_path_buf(),
                             trust_state,
                         )?;
+                        channel_socket.logical_tx = expected;
+                        channel_socket.local_seq = local_seq;
+                        channel_socket.peer_seq = u64::from(peer_seq);
                         send(
                             socket,
                             self.remote,
@@ -4233,7 +4977,66 @@ impl Link {
     }
 }
 
+/// File offers may arrive on the most recently registered mirror link.
+/// Every link receives the current policy and subsequent UI commands.
+pub struct MirrorFileRouter {
+    state: std::sync::Mutex<MirrorFileState>,
+    emit: Box<dyn Fn(crate::NativeEvent) + Send + Sync>,
+}
+
+#[derive(Default)]
+struct MirrorFileState {
+    approval: bool,
+    inbox: Option<PathBuf>,
+    sessions: Vec<std::sync::mpsc::Sender<ServiceCommand>>,
+}
+
+impl MirrorFileRouter {
+    /// Creates the shared router for one desktop client.
+    pub fn new(emit: impl Fn(crate::NativeEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            state: std::sync::Mutex::new(MirrorFileState::default()),
+            emit: Box::new(emit),
+        }
+    }
+
+    /// Updates current sessions and seeds sessions created after a reconnect.
+    pub fn update(&self, command: &ServiceCommand) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match command {
+            ServiceCommand::SetTransferApproval { require_approval } => {
+                state.approval = *require_approval;
+            }
+            ServiceCommand::SetInboxDir(path) => state.inbox = Some(path.clone()),
+            ServiceCommand::RespondFileOffer { .. } => {}
+            _ => return,
+        }
+        state.sessions.retain(|tx| tx.send(command.clone()).is_ok());
+    }
+
+    fn subscribe(&self) -> Receiver<ServiceCommand> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = tx.send(ServiceCommand::SetTransferApproval {
+            require_approval: state.approval,
+        });
+        if let Some(dir) = &state.inbox {
+            let _ = tx.send(ServiceCommand::SetInboxDir(dir.clone()));
+        }
+        state.sessions.push(tx);
+        rx
+    }
+}
+
 pub(crate) struct MirrorPrimaryBridge {
+    file_control: Option<(std::sync::Arc<MirrorFileRouter>, Receiver<ServiceCommand>)>,
+    require_approval: bool,
     socket: UdpSocket,
     session: Link,
     trust_state: TrustRuntimeState,
@@ -4297,19 +5100,21 @@ impl MirrorPrimaryBridge {
             pending_messages,
             drag_staging_dir,
             receive_file_offers: false,
+            file_control: None,
+            require_approval: false,
             file_inbox_dir: None,
         })
     }
 
-    /// Re-attaches the authenticated `00150323` Mesh key from camera setup to
+    /// Re-attaches an authenticated `00150323` Mesh key from a setup handshake to
     /// the primary that carried it, so encrypted replies on that link are not
     /// silently dropped after the transport wrapper changes.
-    pub(crate) fn restore_camera_mesh(
+    pub(crate) fn restore_shared_mesh(
         &mut self,
         mesh_session: Option<super::native_send::MeshSession>,
     ) {
-        let Some((peer_seq, key)) =
-            mesh_session.and_then(super::native_send::MeshSession::into_camera_mesh)
+        let Some((tx, peer_seq, key)) =
+            mesh_session.and_then(super::native_send::MeshSession::into_shared_mesh)
         else {
             return;
         };
@@ -4319,7 +5124,7 @@ impl MirrorPrimaryBridge {
             notifications_denied: false,
             reactive_unsub_sent: HashSet::new(),
             account_peer: DidShort::parse(&self.session.peer_did).ok(),
-            tx: 0,
+            tx,
             local_seq: 1,
             peer_seq,
             mc_seq: 1,
@@ -4327,8 +5132,6 @@ impl MirrorPrimaryBridge {
             synced: true,
             pending_sync: None,
         });
-        // The camera sync handshake used local sequence 1.
-        self.session.next_local_seq = 2;
     }
 
     /// Accepts phone `miLyraShareTransfer` offers arriving on the mirror primary
@@ -4339,9 +5142,82 @@ impl MirrorPrimaryBridge {
         self.receive_file_offers = true;
     }
 
+    pub(crate) fn attach_file_router(&mut self, router: std::sync::Arc<MirrorFileRouter>) {
+        let rx = router.subscribe();
+        self.file_control = Some((router, rx));
+    }
+
+    fn apply_file_commands(&mut self, now: u32) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some((_, rx)) = &self.file_control {
+            for command in rx.try_iter() {
+                match command {
+                    ServiceCommand::SetTransferApproval { require_approval } => {
+                        self.require_approval = require_approval;
+                    }
+                    ServiceCommand::SetInboxDir(dir) => {
+                        self.file_inbox_dir = Some(dir.clone());
+                        for ch in &mut self.session.channel_sockets {
+                            if ch.service_kind == ServiceKind::FileTransfer {
+                                ch.inbox_dir.clone_from(&dir);
+                                if let Some(server) = &mut ch.express_server {
+                                    server.set_inbox_dir(dir.clone());
+                                }
+                            }
+                        }
+                    }
+                    ServiceCommand::RespondFileOffer { offer_id, accept } => {
+                        for ch in &mut self.session.channel_sockets {
+                            if ch
+                                .pending_file_offer
+                                .as_ref()
+                                .is_some_and(|p| p.offer_id == offer_id)
+                            {
+                                ch.respond_pending_file_offer(now, accept)?;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for ch in &mut self.session.channel_sockets {
+            if ch.service_kind == ServiceKind::FileTransfer {
+                ch.set_require_approval(self.require_approval);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn poll(
         &mut self,
         identity_bundle: Option<&IdentityCertBundle>,
+        on_event: &dyn Fn(crate::NativeEvent),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let router = self
+            .file_control
+            .as_ref()
+            .map(|(router, _)| std::sync::Arc::clone(router));
+        self.poll_inner::<NoopPasteboard>(identity_bundle, None, &|event| {
+            if let Some(router) = &router
+                && matches!(
+                    &event,
+                    crate::NativeEvent::FileTransferApprovalRequested { .. }
+                        | crate::NativeEvent::FileTransferProgress { .. }
+                        | crate::NativeEvent::FileReceiveFailed { .. }
+                )
+            {
+                (router.emit)(event);
+            } else {
+                on_event(event);
+            }
+        })
+    }
+
+    fn poll_inner<P: Pasteboard>(
+        &mut self,
+        identity_bundle: Option<&IdentityCertBundle>,
+        mut clipboard: Option<&mut ClipboardBridge<P>>,
         on_event: &dyn Fn(crate::NativeEvent),
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = super::link_tick(self.started);
@@ -4356,7 +5232,6 @@ impl MirrorPrimaryBridge {
             self.session.last_ping = Instant::now();
         }
 
-        let mut clipboard: Option<&mut ClipboardBridge<NoopPasteboard>> = None;
         let mut notif_state = NotificationRuntimeState::new(false, notification_config_path());
         let (offer_mode, auto_accept) = if self.receive_file_offers {
             (OfferMode::ReceiveFiles, true)
@@ -4412,6 +5287,7 @@ impl MirrorPrimaryBridge {
         }
 
         let _ = self.session.flush(&self.socket, self.started);
+        self.apply_file_commands(now)?;
         if self
             .session
             .poll_channel_socket(now, &mut self.trust_state, clipboard, Some(on_event))
@@ -4518,6 +5394,13 @@ impl MirrorPrimaryBridge {
         out
     }
 
+    pub(crate) fn has_ready_hardware_channel(&self) -> bool {
+        self.session
+            .channel_sockets
+            .iter()
+            .any(|ch| ch.service_kind == ServiceKind::DistributedHardware && ch.negotiated)
+    }
+
     pub(crate) fn drain_hardware_payloads(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for ch in &mut self.session.channel_sockets {
@@ -4537,6 +5420,78 @@ impl MirrorPrimaryBridge {
             self.session.endpoint.send_datagrams(&frame, now)?,
         )?;
         let _ = self.session.flush(&self.socket, self.started);
+        Ok(())
+    }
+
+    /// Sends `00150323` `OfflineNotify` (when synced) plus `LOGI_CONN_DISCONNECT`
+    /// and briefly pumps KCP so the phone releases any reverse hardware/camera
+    /// channel immediately instead of holding the dead port until its ~14 s timeout.
+    pub(crate) fn send_graceful_disconnect(
+        &mut self,
+        bundle: &IdentityCertBundle,
+        tx: u64,
+        local_seq: u64,
+        peer_seq: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = super::link_tick(self.started);
+        let inbound_channels: Vec<(u64, u64, u64)> = self
+            .session
+            .channel_sockets
+            .iter()
+            .filter(|ch| ch.logical_tx != 0)
+            .map(|ch| (ch.logical_tx, ch.local_seq, ch.peer_seq))
+            .collect();
+        for (ch_tx, ch_local, ch_peer) in inbound_channels {
+            let frame = mc_proto::announce::build_disconnect_with_seq(ch_tx, ch_local, ch_peer);
+            let _ = send(
+                &self.socket,
+                self.session.remote,
+                self.session.endpoint.send_datagrams(&frame, now)?,
+            );
+        }
+        let mesh_ids = self
+            .session
+            .mesh
+            .as_ref()
+            .map(|m| (m.tx, m.local_seq, u64::from(m.peer_seq)));
+        if self.session.mesh.is_some() {
+            let _ =
+                self.session
+                    .send_mesh_offline_notify(&self.socket, now, &self.local_name, bundle);
+        }
+        if let Some((mesh_tx, mesh_local, mesh_peer)) = mesh_ids
+            && mesh_tx != 0
+        {
+            let frame =
+                mc_proto::announce::build_disconnect_with_seq(mesh_tx, mesh_local, mesh_peer);
+            let _ = send(
+                &self.socket,
+                self.session.remote,
+                self.session.endpoint.send_datagrams(&frame, now)?,
+            );
+        }
+        let frame = mc_proto::announce::build_disconnect_with_seq(tx, local_seq, peer_seq);
+        let _ = send(
+            &self.socket,
+            self.session.remote,
+            self.session.endpoint.send_datagrams(&frame, now)?,
+        );
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let mut buf = [0_u8; 4096];
+        while Instant::now() < deadline {
+            let tick = super::link_tick(self.started);
+            let _ = self.session.flush(&self.socket, self.started);
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == self.session.remote => {
+                    let _ = self.session.endpoint.receive(&buf[..len], tick);
+                }
+                Ok(_) => {}
+                Err(err) if crate::udp_recv_error_is_benign(&err) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
         Ok(())
     }
 
@@ -4571,6 +5526,13 @@ impl MirrorPrimaryBridge {
             data_hex,
             error_code,
         );
+    }
+}
+
+fn emit_diagnostic(on_event: Option<&dyn Fn(crate::NativeEvent)>, message: String) {
+    eprintln!("{message}");
+    if let Some(cb) = on_event {
+        cb(crate::NativeEvent::DiagnosticLog { message });
     }
 }
 
@@ -4749,17 +5711,24 @@ fn open_channel_socket(
         transport_key: RecordKey::new(&request.transport_key),
         remote: None,
         service_kind,
+        logical_tx: 0,
+        local_seq: 0,
+        peer_seq: u64::from(peer_seq),
         negotiated: false,
         pending_handshake_at: None,
         peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-        receive_files,
-        auto_accept,
+        file_policy: IncomingFilePolicy::from_flags(receive_files, auto_accept, false),
+        pending_file_offer: None,
         inbox_dir,
         reassembler: FragmentReassembler::new(),
         byte_stream: ByteStreamReassembler::new(),
+        next_control_serial: 0,
         express_server: None,
         received_files: Vec::new(),
         completed_tasks: 0,
+        transfer_manifest: None,
+        active_transfer_streams: HashMap::new(),
+        completed_transfer_streams: HashMap::new(),
         trust_session,
         hardware_inbox: std::collections::VecDeque::new(),
         synergy_incoming: HashMap::new(),
@@ -4822,26 +5791,6 @@ fn send(socket: &UdpSocket, to: SocketAddr, datagrams: Vec<Vec<u8>>) -> io::Resu
     Ok(())
 }
 
-/// Whether a failed `recv_from` is a normal UDP event rather than a reason to
-/// tear down the long-lived receiver.
-///
-/// On Windows an ICMP port-unreachable queued by a previous `send_to` is
-/// reported as `WSAECONNRESET` (`ConnectionReset`) on the next `recv_from` for
-/// the same unconnected UDP socket. That commonly happens when a phone leaves
-/// Wi-Fi or a cached peer address is no longer listening; the socket remains
-/// valid and must simply be polled again.
-fn udp_recv_error_is_benign(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock
-            | ErrorKind::TimedOut
-            | ErrorKind::Interrupted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionRefused
-    )
-}
-
 fn offered_service(frame: &Announcement) -> Option<ServiceKind> {
     if frame.category != 5 {
         return None;
@@ -4856,7 +5805,16 @@ fn classify_service(raw: &str) -> Option<ServiceKind> {
     if raw == super::native_send::SERVICE_LYRA_MESH {
         return Some(ServiceKind::Mesh);
     }
-    if raw == CLIPBOARD_SERVICE {
+    // The phone opens the clipboard channel under one of several package
+    // aliases depending on its HyperOS build. We advertise both the
+    // `com.milink.service` and `pcmanager` service names, so recognise the
+    // full set instead of silently dropping offers for an alias.
+    if matches!(
+        raw,
+        CLIPBOARD_SERVICE
+            | "pcmanager:universalClipboard"
+            | "com.xiaomi.hyperConnect:universalClipboard"
+    ) {
         return Some(ServiceKind::Clipboard);
     }
     if raw == mc_mirror::wire::SERVICE_TRUST_SERVICE {
@@ -4906,6 +5864,41 @@ mod tests {
     use mc_proto::hello::DeviceInfo;
 
     #[test]
+    fn manifest_matching_tolerates_document_metadata_differences() {
+        let manifest = IncomingTransfer::new(
+            "document-task".to_owned(),
+            vec![FileInfo {
+                name: "年度总结.pdf".to_owned(),
+                size: 1_200,
+                id: "provider-file-id".to_owned(),
+                hash: String::new(),
+                mime_type: "application/pdf".to_owned(),
+            }],
+        );
+        let stream = StreamSend {
+            reserved: 0,
+            stream_id: 4,
+            content_length: 2_048,
+            filename: r"content://provider/年度总结.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            extra: "different-local-id".to_owned(),
+        };
+
+        assert_eq!(
+            manifest.match_stream(&stream),
+            Some(0),
+            "a document provider may expose a different size, path prefix, or file id"
+        );
+
+        let unrelated = StreamSend {
+            filename: "another.docx".to_owned(),
+            extra: "unrelated".to_owned(),
+            ..stream
+        };
+        assert_eq!(manifest.match_stream(&unrelated), None);
+    }
+
+    #[test]
     fn pcmanager_file_offer_is_recognized_as_file_transfer() {
         assert_eq!(
             classify_service("pcmanager:miLyraShareTransfer"),
@@ -4919,6 +5912,14 @@ mod tests {
         assert_eq!(
             classify_service("pcmanager:synergy"),
             Some(ServiceKind::Synergy)
+        );
+        assert_eq!(
+            classify_service("pcmanager:universalClipboard"),
+            Some(ServiceKind::Clipboard)
+        );
+        assert_eq!(
+            classify_service("com.xiaomi.hyperConnect:universalClipboard"),
+            Some(ServiceKind::Clipboard)
         );
         assert_eq!(classify_service("pcmanager:unknown"), None);
     }
@@ -4994,11 +5995,11 @@ mod tests {
             ErrorKind::ConnectionRefused,
         ] {
             assert!(
-                udp_recv_error_is_benign(&io::Error::from(kind)),
+                crate::udp_recv_error_is_benign(&io::Error::from(kind)),
                 "{kind:?} must not terminate the receiver"
             );
         }
-        assert!(!udp_recv_error_is_benign(&io::Error::from(
+        assert!(!crate::udp_recv_error_is_benign(&io::Error::from(
             ErrorKind::InvalidInput
         )));
     }
@@ -5155,6 +6156,7 @@ mod tests {
             clipboard: false,
             external_clipboard: false,
             notification_sync: false,
+            discoverable_by_everyone: true,
             identity_bundle: None,
         };
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -5239,11 +6241,23 @@ mod tests {
             pending_messages: Vec::new(),
             drag_staging_dir: staging.clone(),
             receive_file_offers: false,
+            file_control: None,
+            require_approval: false,
             file_inbox_dir: None,
         });
         // The cast pre-registration makes HyperOS choose this primary, so it
         // must be able to accept the file offer, not only confirm the link.
         bridge.borrow_mut().enable_file_receive(staging.clone());
+        let (tx, offers) = std::sync::mpsc::channel();
+        let router = std::sync::Arc::new(MirrorFileRouter::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        router.update(&ServiceCommand::SetTransferApproval {
+            require_approval: true,
+        });
+        bridge
+            .borrow_mut()
+            .attach_file_router(std::sync::Arc::clone(&router));
         let events: RefCell<Vec<crate::NativeEvent>> = RefCell::new(Vec::new());
 
         let mut primary_exchange = |payload: &[u8], now: &mut u32| -> Vec<Message> {
@@ -5464,6 +6478,25 @@ mod tests {
         .encode_envelope();
         let req_chunks = ByteStreamChunk::encode_all(0, &request);
         let ch_msgs = channel_pump(Some(&send_express(&req_chunks[0])), &mut now);
+        assert!(
+            ch_msgs.is_empty(),
+            "must wait for approval even during casting"
+        );
+        let crate::NativeEvent::FileTransferApprovalRequested { offer_id, .. } =
+            offers.try_recv().unwrap()
+        else {
+            panic!("expected a desktop approval prompt")
+        };
+        router.update(&ServiceCommand::RespondFileOffer {
+            offer_id: offer_id + 1,
+            accept: true,
+        });
+        assert_eq!(channel_pump(None, &mut now), Vec::<Vec<u8>>::new());
+        router.update(&ServiceCommand::RespondFileOffer {
+            offer_id,
+            accept: true,
+        });
+        let ch_msgs = channel_pump(None, &mut now);
         assert_eq!(ch_msgs.len(), 1);
         let accept = ByteStreamChunk::decode(decode_express(&ch_msgs[0])).unwrap();
         let accept_proto = FileSendProtocol::decode(&accept.data).unwrap();
@@ -5490,6 +6523,7 @@ mod tests {
         assert_eq!(
             StreamRcvBegin::decode(decode_express(&ch_msgs[0])).unwrap(),
             StreamRcvBegin {
+                serial: 1,
                 stream_id: 29,
                 mode: 2
             }
@@ -5520,6 +6554,7 @@ mod tests {
         assert_eq!(
             received_end,
             Some(StreamRcvEnd {
+                serial: 2,
                 stream_id: 29,
                 result: 1
             })
@@ -5875,33 +6910,49 @@ mod tests {
         let ch_msgs = channel_pump(Some(&send_express_from_phone(&req_chunks[0])), &mut now);
         assert_eq!(ch_msgs.len(), 1);
         let accept_chunk = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
-        assert_eq!(accept_chunk.data.len(), 6);
+        assert_eq!(accept_chunk.sn, 0);
         let accept_proto = FileSendProtocol::decode(&accept_chunk.data).unwrap();
         assert_eq!(accept_proto.msg_type, TYPE_SEND_REQUEST_RESPONSE);
-        assert_eq!(
-            FileSendRequestResponse::decode(&accept_proto.data)
-                .unwrap()
-                .reject_reason,
-            0
-        );
+        let accepted = FileSendRequestResponse::decode(&accept_proto.data).unwrap();
+        assert_eq!(accepted.reject_reason, 0);
+        assert_eq!(accepted.task_id, "550e8400-e29b-41d4-a716-446655440000");
 
         // 9. Phone sends StreamSend -> Mac replies StreamRcvBegin
-        let stream_send = StreamSend {
+        let stream_send_desc = StreamSend {
             reserved: 0,
             stream_id: 27,
             content_length: i64::try_from(file_bytes.len()).unwrap(),
             filename: "sunset.jpg".to_owned(),
             mime_type: "image/jpeg".to_owned(),
             extra: String::new(),
-        }
-        .encode();
+        };
+        let stream_send = stream_send_desc.encode();
         let ch_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
         assert_eq!(ch_msgs.len(), 1);
         let begin = StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
         assert_eq!(
             begin,
             StreamRcvBegin {
+                serial: 1,
                 stream_id: 27,
+                mode: 2
+            }
+        );
+        // A HyperOS sender retries the same manifest entry under a fresh
+        // stream id while the first attempt is still active. That retry must
+        // receive another RcvBegin, not a failure result.
+        let retry_stream = StreamSend {
+            stream_id: 28,
+            ..stream_send_desc
+        }
+        .encode();
+        let ch_msgs = channel_pump(Some(&send_express_from_phone(&retry_stream)), &mut now);
+        assert_eq!(ch_msgs.len(), 1);
+        assert_eq!(
+            StreamRcvBegin::decode(decode_express_from_mac(&ch_msgs[0])).unwrap(),
+            StreamRcvBegin {
+                serial: 2,
+                stream_id: 28,
                 mode: 2
             }
         );
@@ -5915,27 +6966,51 @@ mod tests {
                 .unwrap(),
             file_bytes.len() as u64
         );
+        assert_eq!(
+            data_client
+                .send_stream(28, &mut file_bytes.as_slice(), 16 * 1024)
+                .unwrap(),
+            file_bytes.len() as u64
+        );
         data_client.close();
 
         // Wait briefly for ExpressDataServer to finish writing & publish, then poll Mac
-        let mut rcv_end = None;
+        let mut rcv_ends = Vec::new();
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(20));
-            let msgs = channel_pump(None, &mut now);
-            if let Some(first) = msgs.first() {
-                rcv_end = Some(StreamRcvEnd::decode(decode_express_from_mac(first)).unwrap());
+            for msg in channel_pump(None, &mut now) {
+                rcv_ends.push(StreamRcvEnd::decode(decode_express_from_mac(&msg)).unwrap());
+            }
+            if [27, 28]
+                .into_iter()
+                .all(|stream_id| rcv_ends.iter().any(|end| end.stream_id == stream_id))
+            {
                 break;
             }
         }
-        assert_eq!(
-            rcv_end,
-            Some(StreamRcvEnd {
-                stream_id: 27,
+        for stream_id in [27, 28] {
+            assert!(rcv_ends.contains(&StreamRcvEnd {
+                serial: if stream_id == 27 { 4 } else { 3 },
+                stream_id,
                 result: 1
-            })
-        );
+            }));
+        }
+        // A retried StreamSnd for the same manifest entry must re-ack, not
+        // create a second file (`sunset (1).jpg`).
+        let dup_msgs = channel_pump(Some(&send_express_from_phone(&stream_send)), &mut now);
+        assert!(dup_msgs.iter().any(|msg| {
+            StreamRcvEnd::decode(decode_express_from_mac(msg)).unwrap()
+                == StreamRcvEnd {
+                    serial: 6,
+                    stream_id: 27,
+                    result: 1,
+                }
+        }));
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = channel_pump(None, &mut now);
+        assert!(!inbox.join("sunset (1).jpg").exists());
 
-        // 11. Phone sends FileSendComplete -> Mac replies 6-byte CompleteResponse
+        // 11. Phone sends FileSendComplete -> receiver advances its own sn.
         let complete_pb = FileSendComplete {
             version: 1,
             task_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
@@ -5948,13 +7023,12 @@ mod tests {
         );
         assert_eq!(ch_msgs.len(), 1);
         let complete_ack = ByteStreamChunk::decode(decode_express_from_mac(&ch_msgs[0])).unwrap();
-        assert_eq!(complete_ack.data.len(), 6);
-        assert_eq!(
-            FileSendProtocol::decode(&complete_ack.data)
-                .unwrap()
-                .msg_type,
-            TYPE_SEND_COMPLETE_RESPONSE
-        );
+        assert_eq!(complete_ack.sn, 7);
+        let complete_protocol = FileSendProtocol::decode(&complete_ack.data).unwrap();
+        assert_eq!(complete_protocol.msg_type, TYPE_SEND_COMPLETE_RESPONSE);
+        let complete_response = FileSendComplete::decode(&complete_protocol.data).unwrap();
+        assert_eq!(complete_response.version, 1);
+        assert_eq!(complete_response.task_id, "");
 
         // 12. Verify saved file content on disk matches byte-for-byte!
         let saved = inbox.join("sunset.jpg");
@@ -6155,7 +7229,7 @@ mod tests {
                 did_long: did.to_text(),
                 did_short: did.short().to_text(),
                 uni_did: "reuse-test-unidid".to_owned(),
-                device_type: 14,
+                device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
                 private_key_hex,
                 cert2_pem: cert_pem.clone(),
                 cert3_pem: cert_pem,
@@ -6202,6 +7276,7 @@ mod tests {
                 clipboard: true,
                 external_clipboard: true,
                 notification_sync: false,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(mac_bundle),
             };
             let mut bridge =
@@ -6538,7 +7613,7 @@ mod tests {
                 did_long: did.to_text(),
                 did_short: did.short().to_text(),
                 uni_did: "notif-test-unidid".to_owned(),
-                device_type: 14,
+                device_type: u32::from(mc_proto::platform::default_lyra_device_type()),
                 private_key_hex,
                 cert2_pem: cert_pem.clone(),
                 cert3_pem: cert_pem,
@@ -6593,6 +7668,7 @@ mod tests {
                 clipboard: false,
                 external_clipboard: false,
                 notification_sync: true,
+                discoverable_by_everyone: false,
                 identity_bundle: Some(mac_bundle),
             };
 
@@ -7064,17 +8140,24 @@ mod tests {
             transport_key: RecordKey::new(&transport_key_bytes),
             remote: None,
             service_kind: ServiceKind::Synergy,
+            logical_tx: 0,
+            local_seq: 0,
+            peer_seq: 0,
             negotiated: false,
             pending_handshake_at: None,
             peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
-            receive_files: false,
-            auto_accept: true,
+            file_policy: IncomingFilePolicy::Disabled,
+            pending_file_offer: None,
             inbox_dir: inbox_dir.clone(),
             reassembler: FragmentReassembler::new(),
             byte_stream: ByteStreamReassembler::new(),
+            next_control_serial: 0,
             express_server: None,
             received_files: Vec::new(),
             completed_tasks: 0,
+            transfer_manifest: None,
+            active_transfer_streams: HashMap::new(),
+            completed_transfer_streams: HashMap::new(),
             trust_session: None,
             hardware_inbox: std::collections::VecDeque::new(),
             synergy_incoming: HashMap::new(),
@@ -7160,5 +8243,203 @@ mod tests {
             other => panic!("expected FileReceived, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    fn test_file_transfer_channel(
+        socket: UdpSocket,
+        inbox_dir: PathBuf,
+        server: ExpressDataServer,
+    ) -> ChannelSocket {
+        ChannelSocket {
+            socket,
+            endpoint: Endpoint::new(),
+            transport_key: RecordKey::new(&[0x11; 32]),
+            remote: None,
+            service_kind: ServiceKind::FileTransfer,
+            logical_tx: 0,
+            local_seq: 0,
+            peer_seq: 0,
+            negotiated: true,
+            pending_handshake_at: None,
+            peer_mtu: usize::try_from(DEFAULT_CHANNEL_MTU).unwrap_or(65_280),
+            file_policy: IncomingFilePolicy::AutoAccept,
+            pending_file_offer: None,
+            inbox_dir,
+            reassembler: FragmentReassembler::new(),
+            byte_stream: ByteStreamReassembler::new(),
+            next_control_serial: 0,
+            express_server: Some(server),
+            received_files: Vec::new(),
+            completed_tasks: 0,
+            transfer_manifest: None,
+            active_transfer_streams: HashMap::new(),
+            completed_transfer_streams: HashMap::new(),
+            trust_session: None,
+            hardware_inbox: std::collections::VecDeque::new(),
+            synergy_incoming: HashMap::new(),
+            synergy_events: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn set_inbox_dir_updates_runtime_path_and_active_file_transfer_channel() {
+        let root = std::env::temp_dir().join(format!(
+            "mcl-set-inbox-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let (initial, updated) = (root.join("initial"), root.join("updated"));
+        std::fs::create_dir_all(&initial).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = socket.local_addr().unwrap();
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "test",
+            phone: None,
+            port: 0,
+            duration: None,
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: initial.clone(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            discoverable_by_everyone: true,
+            identity_bundle: None,
+        };
+        let key = generate_transfer_key().unwrap();
+        let server = ExpressDataServer::start("127.0.0.1:0", &key, initial.clone()).unwrap();
+        let ch_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        ch_sock.set_nonblocking(true).unwrap();
+        let mut links = HashMap::from([(
+            peer_addr,
+            Link {
+                endpoint: Endpoint::new(),
+                remote: peer_addr,
+                peer_did: "BA1BB132".to_owned(),
+                peer_account_hash: "0000".to_owned(),
+                last_seen: Instant::now(),
+                keepalive_enabled: false,
+                last_ping: Instant::now(),
+                offer: OfferStage::Idle,
+                outbound_mesh: None,
+                outbound_synergy: None,
+                next_local_seq: 1,
+                channel_sockets: vec![test_file_transfer_channel(ch_sock, initial.clone(), server)],
+                mesh: None,
+                mesh_disconnected: false,
+            },
+        )]);
+        let mut active_inbox = initial;
+        let mut require_approval = false;
+        let mut trust_state = TrustRuntimeState::new("0F1E2D3C".to_owned(), String::new());
+        let mut notif_state = NotificationRuntimeState::new(false, root.join("notif.json"));
+
+        process_command::<NoopPasteboard>(
+            ServiceCommand::SetInboxDir(updated.clone()),
+            &socket,
+            0,
+            &options,
+            &mut active_inbox,
+            &mut require_approval,
+            &mut links,
+            &mut trust_state,
+            &mut notif_state,
+            None,
+            None,
+        );
+
+        assert_eq!(active_inbox, updated);
+        assert_eq!(links[&peer_addr].channel_sockets[0].inbox_dir, updated);
+
+        process_command::<NoopPasteboard>(
+            ServiceCommand::SetTransferApproval {
+                require_approval: true,
+            },
+            &socket,
+            0,
+            &options,
+            &mut active_inbox,
+            &mut require_approval,
+            &mut links,
+            &mut trust_state,
+            &mut notif_state,
+            None,
+            None,
+        );
+        assert!(require_approval);
+        let ch = &links[&peer_addr].channel_sockets[0];
+        assert_eq!(ch.file_policy, IncomingFilePolicy::RequireApproval);
+        ch.express_server
+            .as_ref()
+            .unwrap()
+            .start_receive(9, "after-switch.bin")
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&updated).unwrap().count(), 1);
+        drop(links);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emit_diagnostic_forwards_message_to_event_callback() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let cb = |ev: crate::NativeEvent| seen.borrow_mut().push(ev);
+        emit_diagnostic(Some(&cb), "clipboard read busy".to_owned());
+        let events = seen.into_inner();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            crate::NativeEvent::DiagnosticLog { message } if message == "clipboard read busy"
+        ));
+    }
+
+    #[test]
+    fn same_account_only_rejects_unsolicited_stranger_hello() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client_ep = Endpoint::new();
+        let hello = HelloRole::Initiator.build(
+            DidShort::parse("12345678").unwrap(),
+            "Stranger Phone",
+            "BEEF",
+        );
+        for d in client_ep.send_datagrams(&hello.to_bytes(), 1).unwrap() {
+            client_sock.send_to(&d, server_addr).unwrap();
+        }
+
+        let options = ReceiveOptions {
+            template: None,
+            identity: DidShort::parse("0F1E2D3C").unwrap(),
+            name: "Private Mac",
+            phone: None,
+            port: 0,
+            duration: Some(Duration::from_millis(120)),
+            offer_mode: OfferMode::ReceiveFiles,
+            inbox_dir: std::env::temp_dir(),
+            auto_accept: true,
+            clipboard: false,
+            external_clipboard: false,
+            notification_sync: false,
+            discoverable_by_everyone: false,
+            identity_bundle: None,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let summary = run_udp_loop_with_clipboard_and_events::<NoopPasteboard>(
+            &server_sock,
+            None,
+            &options,
+            None,
+            &stop,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.greeted, 0);
     }
 }

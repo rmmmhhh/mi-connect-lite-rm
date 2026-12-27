@@ -19,7 +19,9 @@ let rustLibDir: String = {
     let rustReleaseDir = repoRoot.appendingPathComponent("target/release").path
     let rustDebugDir = repoRoot.appendingPathComponent("target/debug").path
     for candidate in [hostTripleDir, rustReleaseDir, rustDebugDir] {
-        if FileManager.default.fileExists(atPath: candidate + "/libmc_ffi.a") {
+        if FileManager.default.fileExists(atPath: candidate + "/libmc_ffi.dylib")
+            || FileManager.default.fileExists(atPath: candidate + "/libmc_ffi.a")
+        {
             return candidate
         }
     }
@@ -48,7 +50,13 @@ let package = Package(
             dependencies: ["CMiConnectFFI"],
             path: "Sources/MiConnectCore",
             linkerSettings: [
-                .unsafeFlags(["-L\(rustLibDir)", "-lmc_ffi"]),
+                .unsafeFlags([
+                    "-L\(rustLibDir)",
+                    "-lmc_ffi",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+                    "-Xlinker", "-rpath", "-Xlinker", rustLibDir,
+                    "-Xlinker", "-dead_strip",
+                ]),
                 .linkedLibrary("resolv"),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),

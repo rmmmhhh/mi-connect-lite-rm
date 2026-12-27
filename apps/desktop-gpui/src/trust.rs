@@ -47,18 +47,161 @@ pub fn is_windows_hello_available() -> bool {
     use windows::Security::Credentials::UI::{
         UserConsentVerifier, UserConsentVerifierAvailability,
     };
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let Ok(op) = UserConsentVerifier::CheckAvailabilityAsync() else {
         return false;
     };
     matches!(op.join(), Ok(UserConsentVerifierAvailability::Available))
 }
 
+/// Finds a visible top-level window belonging to the current process (or the
+/// current foreground window) to anchor the desktop Windows Hello prompt.
+fn find_prompt_owner_hwnd() -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let mut pid = 0_u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == state.0 {
+                state.1 = hwnd;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let current_pid = GetCurrentProcessId();
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() {
+            let mut fg_pid = 0_u32;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == current_pid {
+                return fg;
+            }
+        }
+        let mut state = (current_pid, HWND::default());
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut state as *mut (u32, HWND)) as isize),
+        );
+        if !state.1.0.is_null() {
+            return state.1;
+        }
+        fg
+    }
+}
+
+/// Invokes Win32 desktop `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`
+/// so Windows Hello actually presents its modal biometric/PIN dialog over a Win32/GPUI window.
+fn request_verification_for_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: &windows::core::HSTRING,
+) -> windows::core::Result<windows::Security::Credentials::UI::UserConsentVerificationResult> {
+    use std::ffi::c_void;
+    use windows::Security::Credentials::UI::UserConsentVerifier;
+    use windows::Win32::Foundation::HWND;
+    use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface};
+
+    // IID_IUserConsentVerifierInterop = {39E050C3-4E74-441A-8DC0-B81104DF949C}
+    const IID_INTEROP: GUID = GUID::from_u128(0x39e0_50c3_4e74_441a_8dc0_b811_04df_949c);
+
+    struct ComRawGuard(*mut c_void);
+    impl Drop for ComRawGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtable = *(self.0 as *const *const *const c_void);
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtable.add(2));
+                    let _ = release(self.0);
+                }
+            }
+        }
+    }
+
+    let factory: IInspectable = windows::core::factory::<UserConsentVerifier, IInspectable>()?;
+    let mut interop_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        factory.query(&IID_INTEROP, &mut interop_ptr).ok()?;
+    }
+    let _guard = ComRawGuard(interop_ptr);
+
+    fn invoke_typed<T: Interface>(
+        _hint: fn(&HSTRING) -> windows::core::Result<T>,
+        interop_ptr: *mut c_void,
+        hwnd: HWND,
+        message: &HSTRING,
+    ) -> windows::core::Result<T> {
+        let mut op_ptr: *mut c_void = std::ptr::null_mut();
+        let op_iid = T::IID;
+        unsafe {
+            let vtable = *(interop_ptr as *const *const *const c_void);
+            // Slot 6: IUserConsentVerifierInterop::RequestVerificationForWindowAsync
+            let func: unsafe extern "system" fn(
+                *mut c_void,
+                HWND,
+                *mut c_void,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*vtable.add(6));
+            let hstring_abi: *mut c_void = std::mem::transmute_copy(message);
+            func(interop_ptr, hwnd, hstring_abi, &op_iid, &mut op_ptr).ok()?;
+            Ok(T::from_raw(op_ptr))
+        }
+    }
+
+    let op = invoke_typed(
+        UserConsentVerifier::RequestVerificationAsync,
+        interop_ptr,
+        hwnd,
+        message,
+    )?;
+    op.join()
+}
+
 /// Prompts the user via Windows Hello (fingerprint / face / PIN).
 fn verify_windows_hello(message: &str) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, SetForegroundWindow,
+    };
     use windows::core::HSTRING;
 
-    let Ok(op) = UserConsentVerifier::RequestVerificationAsync(&HSTRING::from(message)) else {
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let hmsg = HSTRING::from(message);
+    let hwnd = find_prompt_owner_hwnd();
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        match request_verification_for_window(hwnd, &hmsg) {
+            Ok(result) => {
+                eprintln!("<- Windows Hello interop verification result: {result:?}");
+                return result == UserConsentVerificationResult::Verified;
+            }
+            Err(err) => {
+                eprintln!(
+                    "<- Windows Hello RequestVerificationForWindowAsync failed ({err}), falling back"
+                );
+            }
+        }
+    }
+
+    let Ok(op) = UserConsentVerifier::RequestVerificationAsync(&hmsg) else {
         return false;
     };
     matches!(op.join(), Ok(UserConsentVerificationResult::Verified))
@@ -111,12 +254,11 @@ pub fn handle_request(
     path: &Path,
     operation: &str,
     payload_hex: &str,
-    require_hello: bool,
+    enabled: bool,
 ) -> TrustOutcome {
     match operation {
         "bind" => {
-            if require_hello && !verify_windows_hello("验证身份以绑定小米手机跨端解锁")
-            {
+            if !enabled || !verify_windows_hello("验证身份以绑定小米手机跨端解锁") {
                 return TrustOutcome {
                     ok: false,
                     data_hex: String::new(),
@@ -144,7 +286,7 @@ pub fn handle_request(
                     error_code: 1,
                 };
             };
-            if require_hello && !verify_windows_hello("使用 Windows Hello 解锁小米手机") {
+            if !enabled || !verify_windows_hello("使用 Windows Hello 解锁小米手机") {
                 return TrustOutcome {
                     ok: false,
                     data_hex: String::new(),
@@ -377,9 +519,12 @@ mod tests {
         let sig = sign_pkcs1_sha256(&path, b"challenge-prefix").expect("sign challenge");
         assert_eq!(sig.len(), 256, "RSA-2048 signature is 256 bytes");
 
-        let auth = handle_request(&path, "auth", "6368616c6c656e6765", false);
-        assert!(auth.ok);
-        assert_eq!(auth.data_hex.len(), 512);
+        // A disabled preference must reject even a request with an existing key.
+        for operation in ["bind", "auth"] {
+            let denied = handle_request(&path, operation, "6368616c6c656e6765", false);
+            assert!(!denied.ok && denied.data_hex.is_empty());
+            assert_eq!(denied.error_code, 2);
+        }
 
         reset_key(&path);
         assert!(load_public_key_pkcs1(&path).is_none());

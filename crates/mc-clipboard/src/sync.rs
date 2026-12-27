@@ -38,12 +38,27 @@ pub struct ClipboardBridge<P> {
     next_seq: u64,
     last_digest: Option<[u8; 32]>,
     recent: Option<RecentPhoneWrite>,
+    last_seq_num: Option<u32>,
 }
 
 impl<P: Pasteboard> ClipboardBridge<P> {
     /// Initializes the bridge and snapshots the current pasteboard so startup
     /// does not immediately broadcast stale pre-existing clipboard contents.
+    ///
+    /// The first sequence id is seeded from the current time instead of
+    /// starting at 1: `HyperOS`'s `UniClip` derives its session id from
+    /// `<did>_<sequence>`, so a fixed per-process start would repeat after an
+    /// app restart and its duplicate filter can discard the first copy.
     pub fn new(local_did: impl Into<String>, pasteboard: P) -> io::Result<Self> {
+        Self::new_with_sequence(local_did, pasteboard, fresh_sequence())
+    }
+
+    fn new_with_sequence(
+        local_did: impl Into<String>,
+        pasteboard: P,
+        next_seq: u64,
+    ) -> io::Result<Self> {
+        let seq_num = pasteboard.sequence_number();
         let initial = pasteboard
             .read_text()?
             .filter(|t| !t.is_empty())
@@ -51,9 +66,10 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Ok(Self {
             local_did: local_did.into(),
             pasteboard,
-            next_seq: 1,
+            next_seq,
             last_digest: initial,
             recent: None,
+            last_seq_num: seq_num,
         })
     }
 
@@ -62,6 +78,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     /// startup when RDP, a browser, or a clipboard manager holds `OpenClipboard`).
     #[must_use]
     pub fn new_best_effort(local_did: impl Into<String>, pasteboard: P) -> Self {
+        let seq_num = pasteboard.sequence_number();
         let initial = pasteboard
             .read_text()
             .ok()
@@ -71,9 +88,10 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         Self {
             local_did: local_did.into(),
             pasteboard,
-            next_seq: 1,
+            next_seq: fresh_sequence(),
             last_digest: initial,
             recent: None,
+            last_seq_num: seq_num,
         }
     }
 
@@ -89,6 +107,26 @@ impl<P: Pasteboard> ClipboardBridge<P> {
     /// Returns `Ok(None)` when the clipboard is unchanged, empty, echoes the
     /// last remote write, or carries a concealed/transient marker.
     pub fn poll_local(&mut self) -> io::Result<Option<ClipPacket>> {
+        let Some((text, digest)) = self.take_local_change()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.build_local_packet(&text, digest)))
+    }
+
+    /// Returns newly copied local text after applying the same sensitivity and
+    /// echo checks as [`Self::poll_local`].
+    ///
+    /// Used by transports with their own text framing, such as the mirror
+    /// protocol's `ProtoClipboard` message.
+    pub fn poll_local_text(&mut self) -> io::Result<Option<String>> {
+        Ok(self.take_local_change()?.map(|(text, _)| text))
+    }
+
+    fn take_local_change(&mut self) -> io::Result<Option<(String, [u8; 32])>> {
+        let current_seq = self.pasteboard.sequence_number();
+        if current_seq.is_some() && current_seq == self.last_seq_num {
+            return Ok(None);
+        }
         if self
             .recent
             .as_ref()
@@ -98,19 +136,23 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         }
         let Some(text) = self.pasteboard.read_text()? else {
             self.recent = None;
+            self.last_seq_num = current_seq;
             return Ok(None);
         };
         if text.is_empty() {
             self.recent = None;
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         let digest = sha256(text.as_bytes());
         if self.last_digest == Some(digest) {
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         let recent = self.recent.take();
         if self.pasteboard.is_sensitive() {
             self.last_digest = Some(digest);
+            self.last_seq_num = current_seq;
             return Ok(None);
         }
         if let Some(write) = recent
@@ -121,7 +163,9 @@ impl<P: Pasteboard> ClipboardBridge<P> {
             // Keep the phone digest. Do not send the replay back to peers.
             return Ok(None);
         }
-        Ok(Some(self.build_local_packet(&text, digest)))
+        self.last_digest = Some(digest);
+        self.last_seq_num = current_seq;
+        Ok(Some((text, digest)))
     }
 
     /// Encodes a host-supplied local clipboard text into a [`ClipPacket`] while
@@ -144,7 +188,7 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         self.recent = None;
         self.last_digest = Some(digest);
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq = (self.next_seq % 127) + 1;
         let seq_id = u8::try_from(((seq - 1) % 127) + 1).unwrap_or(1);
         let broadcast = BroadcastMessage::from_text_with_sequence(text, seq_id);
         let (base, extend) = broadcast.encode();
@@ -204,10 +248,12 @@ impl<P: Pasteboard> ClipboardBridge<P> {
         self.recent = None;
         self.pasteboard.write_text_local_only(text)?;
         self.last_digest = Some(digest);
+        self.last_seq_num = self.pasteboard.sequence_number();
         Ok(true)
     }
 
-    fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {
+    /// Writes remote text locally without echoing it back to the peer.
+    pub fn apply_remote_text(&mut self, text: &str) -> Result<Option<String>, SyncError> {
         if text.is_empty() {
             return Ok(None);
         }
@@ -225,8 +271,16 @@ impl<P: Pasteboard> ClipboardBridge<P> {
                 until: Instant::now() + Duration::from_millis(1000),
             });
         self.last_digest = Some(digest);
+        self.last_seq_num = self.pasteboard.sequence_number();
         Ok(Some(text.to_owned()))
     }
+}
+
+fn fresh_sequence() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    ((now.as_nanos() % 127) as u64) + 1
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -319,7 +373,7 @@ mod tests {
     fn skips_stale_initial_content_and_suppresses_echo_loops() {
         let pb = MemoryPasteboard::new();
         pb.set(Some("pre-existing"), false);
-        let mut mac = ClipboardBridge::new("0F1E2D3C", pb).unwrap();
+        let mut mac = ClipboardBridge::new_with_sequence("0F1E2D3C", pb, 1).unwrap();
 
         // Stale content on startup is not broadcast.
         assert_eq!(mac.poll_local().unwrap(), None);
@@ -339,7 +393,7 @@ mod tests {
 
         // Remote peer receives it and applies locally without echoing back!
         let peer_pb = MemoryPasteboard::new();
-        let mut peer = ClipboardBridge::new("1A2B3C4D", peer_pb).unwrap();
+        let mut peer = ClipboardBridge::new_with_sequence("1A2B3C4D", peer_pb, 1).unwrap();
         assert_eq!(
             peer.apply_remote_packet(&pkt).unwrap(),
             Some("https://xiaomi.com".to_owned())
@@ -364,11 +418,30 @@ mod tests {
     }
 
     #[test]
+    fn raw_text_poll_and_remote_write_preserve_the_same_echo_filter() {
+        let pb = MemoryPasteboard::new();
+        let mut bridge = ClipboardBridge::new_with_sequence("TESTMAC1", pb, 1).unwrap();
+        bridge.pasteboard().set(Some("电脑文本"), false);
+
+        assert_eq!(
+            bridge.poll_local_text().unwrap().as_deref(),
+            Some("电脑文本")
+        );
+        assert_eq!(bridge.poll_local_text().unwrap(), None);
+
+        assert_eq!(
+            bridge.apply_remote_text("手机文本").unwrap().as_deref(),
+            Some("手机文本")
+        );
+        assert_eq!(bridge.poll_local_text().unwrap(), None);
+    }
+
+    #[test]
     fn consecutive_local_copies_increment_sequence_id_and_push_suppresses_echo() {
         use crate::pasteboard::NoopPasteboard;
 
         let pb = MemoryPasteboard::new();
-        let mut bridge = ClipboardBridge::new("53CA9587", pb).unwrap();
+        let mut bridge = ClipboardBridge::new_with_sequence("53CA9587", pb, 1).unwrap();
 
         let mut seq_ids = Vec::new();
         for text in ["copy one", "copy two", "copy three"] {
@@ -379,7 +452,8 @@ mod tests {
         assert_eq!(seq_ids, vec![1, 2, 3]);
 
         // NoopPasteboard + push_local_text: external clipboard changes work and remote writes suppress echo.
-        let mut external = ClipboardBridge::new("53CA9587", NoopPasteboard::new()).unwrap();
+        let mut external =
+            ClipboardBridge::new_with_sequence("53CA9587", NoopPasteboard::new(), 1).unwrap();
         let pkt1 = external.push_local_text("first host copy").unwrap();
         assert_eq!(pkt1.base[0] >> 1, 1);
         assert_eq!(external.push_local_text("first host copy"), None);
@@ -394,5 +468,31 @@ mod tests {
         );
         // Echo of remote text must be ignored.
         assert_eq!(external.push_local_text("from xiaomi"), None);
+    }
+
+    #[test]
+    fn unchanged_sequence_number_short_circuits_clipboard_reads() {
+        let pb = MemoryPasteboard::new();
+        pb.set(Some("initial"), false);
+        let mut bridge = ClipboardBridge::new_with_sequence("WIN12345", pb, 1).unwrap();
+        assert_eq!(bridge.pasteboard().read_count(), 1);
+
+        // 100 idle polls must perform ZERO pasteboard reads when seq is unchanged.
+        for _ in 0..100 {
+            assert_eq!(bridge.poll_local().unwrap(), None);
+        }
+        assert_eq!(bridge.pasteboard().read_count(), 1);
+
+        // Changing the clipboard bumps the sequence number and triggers exactly one read.
+        bridge.pasteboard().set(Some("updated"), false);
+        assert!(bridge.poll_local().unwrap().is_some());
+        assert_eq!(bridge.pasteboard().read_count(), 2);
+
+        // Remote writes update the stored sequence number so subsequent polls stay zero-read.
+        assert!(bridge.apply_remote_text("from phone").unwrap().is_some());
+        for _ in 0..20 {
+            assert_eq!(bridge.poll_local().unwrap(), None);
+        }
+        assert_eq!(bridge.pasteboard().read_count(), 2);
     }
 }

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/cakeal/mi-connect-lite"
@@ -52,7 +52,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
 webpki-roots = "1"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = "2"
 sha1 = "0.11"
 hickory-proto = "0.26"
@@ -61,9 +61,9 @@ socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
-strip = "debuginfo"
+strip = "symbols"
 
 [workspace.lints.rust]
 missing_docs = "warn"

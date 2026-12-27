@@ -18,16 +18,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subscreen::Subscreen;
 pub use subscreen::{PhoneApp, query_recent};
 
+use mc_clipboard::pasteboard::SystemPasteboard;
+use mc_clipboard::sync::ClipboardBridge;
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
 use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
-    self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_COMMAND, MSG_DRAG,
-    MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
+    self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_CLIPBOARD, MSG_COMMAND,
+    MSG_DRAG, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
     MSG_SCREEN_CONFIG_CHANGED, MSG_SCREEN_PERMISSION, MSG_SIMPLE_EVENT, MSG_TRUST,
     MSG_VALUE_CHANGED, MouseAction, ProtoClipData, ProtoClipDataFile, ProtoClipDataItem,
-    ProtoCommand, ProtoDrag, ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse,
+    ProtoClipboard, ProtoCommand, ProtoDrag, ProtoFinger, ProtoKeyEvent, ProtoKeyboard, ProtoMouse,
     ProtoScreenAction, ProtoScreenConfigurationChanged, ProtoScreenPermission, ProtoSimpleEvent,
     ProtoValueChanged, ScreenActionKind, ScreenConfiguration, TouchAction, trust_msg_type,
     value_changed_type,
@@ -40,6 +42,7 @@ use crate::receive_probe::{MirrorPrimaryBridge, SynergyEvent};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const WFD_RECONNECT_ATTEMPTS: usize = 3;
 
 /// Callback delivering a completed ordinary phone share from the mirror
 /// primary to the UI's normal receiver event queue.
@@ -75,6 +78,11 @@ pub struct MirrorOptions {
     /// so history, the main panel banner and the Windows toast stay unchanged
     /// instead of drawing an extra banner inside the mirror window.
     pub on_file_received: Option<MirrorFileReceivedCallback>,
+    /// Shared desktop approval and folder settings for ordinary phone shares.
+    pub file_router: Option<Arc<crate::receive_probe::MirrorFileRouter>>,
+    /// Whether this mirror session should exchange clipboard text with the
+    /// phone over the cast channel's `ProtoClipboard` messages.
+    pub sync_clipboard: bool,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -410,7 +418,7 @@ fn run_mirror_with_audio(
     let started = Instant::now();
     let deadline = started + HANDSHAKE_TIMEOUT;
 
-    let (primary, mut channel, peer_hello, mirror_tx) = negotiate_service_channel(
+    let (primary, mut channel, peer_hello, mirror_tx, shared_mesh) = negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -418,6 +426,7 @@ fn run_mirror_with_audio(
         options.identity_bundle.as_ref(),
         deadline,
         None,
+        true,
     )?;
     let user_id = options
         .identity_bundle
@@ -432,12 +441,20 @@ fn run_mirror_with_audio(
         options.trust_rsa_pub_pkcs1.clone(),
         options.touch_id_available,
     )?;
+    primary_bridge.restore_shared_mesh(shared_mesh);
+    let mut clipboard = (options.sync_clipboard && options.identity_bundle.is_some()).then(|| {
+        ClipboardBridge::new_best_effort(options.identity.to_text(), SystemPasteboard::new())
+    });
+    let mut last_clipboard_poll = Instant::now();
     // Keep the mirror/cast primary able to finish a phone share when HyperOS
     // routes it onto this newer `00150323` registration instead of the
     // receiver socket. Files stay in the staging directory until the window
     // publishes them into the user's inbox.
     if let Some(inbox_dir) = options.inbox_dir.clone() {
         primary_bridge.enable_file_receive(inbox_dir);
+        if let Some(router) = &options.file_router {
+            primary_bridge.attach_file_router(Arc::clone(router));
+        }
     }
     let on_file_received = options.on_file_received.clone();
 
@@ -572,7 +589,6 @@ fn run_mirror_with_audio(
                 "-> mirror retrying OpenMirrorScreen after clearing stale session (attempt {reopen_attempts})"
             );
             if reopen_attempts >= 2 {
-                set_keyboard_connected(&mut channel, active_screen_id, false);
                 let close_action = ProtoScreenAction {
                     session_id: active_session_id,
                     screen_id: active_screen_id,
@@ -705,7 +721,6 @@ fn run_mirror_with_audio(
                             });
                         }
                         if cfg.port > 0 && cfg.port != active_mirror_port {
-                            set_keyboard_connected(&mut channel, active_screen_id, true);
                             active_mirror_port = cfg.port;
                             if (!trust_tracker.status_received
                                 || trust_tracker.enable_status == 0
@@ -742,53 +757,93 @@ fn run_mirror_with_audio(
                                     let mut measured_since = Instant::now();
                                     let mut video_bytes = 0_u64;
                                     let mut video_frames = 0_u64;
-                                    let res = run_wfd_client_with_refresh(&cfg, &child_stop_bg, &refresh, |ev| match ev {
-                                        WfdEvent::Video(au) => {
-                                            let codec_name = match au.codec {
-                                                mc_mirror::ts_demux::VideoCodec::H264 => "h264",
-                                                mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
-                                            };
-                                            if last_codec != Some(codec_name) {
-                                                last_codec = Some(codec_name);
-                                                let _ = ev_tx.send(Ok(codec_name));
-                                                measured_since = Instant::now();
-                                                video_bytes = 0;
-                                                video_frames = 0;
+                                    let mut reconnect_attempt = 0_usize;
+                                    loop {
+                                        let res = run_wfd_client_with_refresh(
+                                            &cfg,
+                                            &child_stop_bg,
+                                            &refresh,
+                                            |ev| match ev {
+                                                WfdEvent::Video(au) => {
+                                                    let codec_name = match au.codec {
+                                                        mc_mirror::ts_demux::VideoCodec::H264 => {
+                                                            "h264"
+                                                        }
+                                                        mc_mirror::ts_demux::VideoCodec::Hevc => {
+                                                            "hevc"
+                                                        }
+                                                    };
+                                                    if last_codec != Some(codec_name) {
+                                                        last_codec = Some(codec_name);
+                                                        let _ = ev_tx.send(Ok(codec_name));
+                                                        measured_since = Instant::now();
+                                                        video_bytes = 0;
+                                                        video_frames = 0;
+                                                    }
+                                                    video_bytes += au.annex_b.len() as u64;
+                                                    video_frames += 1;
+                                                    vcb(au);
+                                                    let elapsed_ms =
+                                                        measured_since.elapsed().as_millis();
+                                                    if elapsed_ms >= 5_000 {
+                                                        let kbit_per_sec = u128::from(video_bytes)
+                                                            * 8
+                                                            / elapsed_ms;
+                                                        let fps_tenths =
+                                                            u128::from(video_frames) * 10_000
+                                                                / elapsed_ms;
+                                                        eprintln!(
+                                                            "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
+                                                            fps_tenths / 10,
+                                                            fps_tenths % 10
+                                                        );
+                                                        measured_since = Instant::now();
+                                                        video_bytes = 0;
+                                                        video_frames = 0;
+                                                    }
+                                                }
+                                                WfdEvent::Audio(au) => acb(au),
+                                                WfdEvent::Playing {
+                                                    transport,
+                                                    presentation_url,
+                                                } => {
+                                                    reconnect_attempt = 0;
+                                                    eprintln!(
+                                                        "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
+                                                    );
+                                                }
+                                                WfdEvent::EncryptionParams { enc_type } => {
+                                                    eprintln!(
+                                                        "<- WFD encryption params: {enc_type}"
+                                                    );
+                                                }
+                                                WfdEvent::TransportStream(_) => {}
+                                            },
+                                        );
+                                        match res {
+                                            Ok(()) => {
+                                                eprintln!("<- mirror WFD RTSP exited cleanly");
+                                                break;
                                             }
-                                            video_bytes += au.annex_b.len() as u64;
-                                            video_frames += 1;
-                                            vcb(au);
-                                            let elapsed_ms = measured_since.elapsed().as_millis();
-                                            if elapsed_ms >= 5_000 {
-                                                let kbit_per_sec = u128::from(video_bytes) * 8 / elapsed_ms;
-                                                let fps_tenths = u128::from(video_frames) * 10_000 / elapsed_ms;
+                                            Err(err)
+                                                if err.is_recoverable()
+                                                    && reconnect_attempt
+                                                        < WFD_RECONNECT_ATTEMPTS =>
+                                            {
+                                                let delay =
+                                                    wfd_reconnect_delay(reconnect_attempt);
+                                                reconnect_attempt += 1;
                                                 eprintln!(
-                                                    "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
-                                                    fps_tenths / 10, fps_tenths % 10
+                                                    "<- mirror WFD RTSP reset ({err}); reconnecting ({reconnect_attempt}/{WFD_RECONNECT_ATTEMPTS}) after {delay:?}"
                                                 );
-                                                measured_since = Instant::now();
-                                                video_bytes = 0;
-                                                video_frames = 0;
+                                                if !wait_for_wfd_retry(&child_stop_bg, delay) {
+                                                    break;
+                                                }
                                             }
-                                        }
-                                        WfdEvent::Audio(au) => acb(au),
-                                        WfdEvent::Playing {
-                                            transport,
-                                            presentation_url,
-                                        } => {
-                                            eprintln!(
-                                                "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
-                                            );
-                                        }
-                                        WfdEvent::EncryptionParams { enc_type } => {
-                                            eprintln!("<- WFD encryption params: {enc_type}");
-                                        }
-                                        WfdEvent::TransportStream(_) => {}
-                                    });
-                                    match res {
-                                        Ok(()) => eprintln!("<- mirror WFD RTSP exited cleanly"),
-                                        Err(err) => {
-                                            let _ = ev_tx.send(Err(err.to_string()));
+                                            Err(err) => {
+                                                let _ = ev_tx.send(Err(err.to_string()));
+                                                break;
+                                            }
                                         }
                                     }
                                 })
@@ -861,12 +916,62 @@ fn run_mirror_with_audio(
                         );
                     }
                 }
+                MSG_CLIPBOARD => match ProtoClipboard::decode(body) {
+                    Ok(message) => {
+                        if let Some(text) = message.text() {
+                            if let Some(bridge) = clipboard.as_mut() {
+                                match bridge.apply_remote_text(text) {
+                                    Ok(Some(text)) => println!(
+                                        "<= mirror clipboard received from phone ({} chars)",
+                                        text.chars().count()
+                                    ),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!("<- failed to apply mirror clipboard: {error}");
+                                    }
+                                }
+                            }
+                        } else {
+                            let items = message.data.as_ref().map_or(0, |data| data.items.len());
+                            println!(
+                                "<- mirror clipboard type=13 had no inline text (items={items}, {} bytes)",
+                                body.len()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "<- mirror clipboard type=13 decode error ({} bytes): {error}",
+                            body.len()
+                        );
+                    }
+                },
                 other => {
                     println!(
                         "<- mirror control message type={other} ({} bytes)",
                         body.len()
                     );
                 }
+            }
+        }
+
+        if got_config
+            && last_clipboard_poll.elapsed() >= Duration::from_millis(80)
+            && let Some(bridge) = clipboard.as_mut()
+        {
+            last_clipboard_poll = Instant::now();
+            match bridge.poll_local_text() {
+                Ok(Some(text)) => {
+                    let message =
+                        ProtoClipboard::from_text(active_session_id, active_screen_id, &text);
+                    send_control(&mut channel, MSG_CLIPBOARD, &message.encode())?;
+                    println!(
+                        "-> mirror clipboard sent to phone ({} chars)",
+                        text.chars().count()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("<- failed to read local clipboard for mirror: {error}"),
             }
         }
 
@@ -904,12 +1009,11 @@ fn run_mirror_with_audio(
                     other => {
                         match &other {
                             MirrorInputCommand::TrustBind { .. } => {
-                                trust_tracker
-                                    .emit(&mut on_state, "请在手机上确认绑定 Mac 触控 ID…");
+                                trust_tracker.emit(&mut on_state, "请在手机上确认绑定这台电脑…");
                             }
                             MirrorInputCommand::TrustUnlock { .. } => {
                                 trust_tracker.authenticating = true;
-                                trust_tracker.emit(&mut on_state, "正在拉起 Mac 触控 ID 解锁…");
+                                trust_tracker.emit(&mut on_state, "正在请求跨设备解锁…");
                             }
                             MirrorInputCommand::Drag {
                                 session_id,
@@ -949,7 +1053,6 @@ fn run_mirror_with_audio(
 
     // Signal CloseScreen + WFD TEARDOWN + Kind-17 LOGI_CONN_DISCONNECT so the phone tears down
     // both the mirror control stream and Wi-Fi Display server before the next connection.
-    set_keyboard_connected(&mut channel, active_screen_id, false);
     let close_action = ProtoScreenAction {
         session_id: fresh_session_id(),
         screen_id: active_screen_id,
@@ -992,6 +1095,27 @@ struct VideoWorker {
     join: Option<JoinHandle<()>>,
 }
 
+fn wfd_reconnect_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(750),
+        _ => Duration::from_millis(1_500),
+    }
+}
+
+fn wait_for_wfd_retry(stop: &AtomicBool, delay: Duration) -> bool {
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
 impl Drop for VideoWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -1017,12 +1141,12 @@ fn send_control(
     channel.send_express(&env)
 }
 
-fn set_keyboard_connected(channel: &mut ChannelClient, screen: u32, connected: bool) {
-    let _ = send_control(
-        channel,
-        MSG_VALUE_CHANGED,
-        &ProtoValueChanged::input_device(screen, connected),
-    );
+fn mouse_button_state(action: MouseAction) -> u32 {
+    match action {
+        MouseAction::LeftDown | MouseAction::LeftDoubleClick | MouseAction::Move => 1,
+        MouseAction::RightDown => 512,
+        _ => 0,
+    }
 }
 
 fn dispatch_input(
@@ -1038,11 +1162,14 @@ fn dispatch_input(
             y,
             scroll_delta,
         } => {
+            // Match the official client and HyperClix: desktop mouse events use
+            // ProtoMouse rather than touch injection so an EditText click isn't
+            // treated as a finger tap that opens the phone IME.
             let msg = ProtoMouse {
                 session_id,
                 screen_id,
                 action: *action,
-                state: 0,
+                state: mouse_button_state(*action),
                 x: *x,
                 y: *y,
                 scroll_delta: *scroll_delta,
@@ -1710,12 +1837,12 @@ impl TrustUiTracker {
         self.authenticating = false;
         if code == 0 {
             if self.locked {
-                "触控 ID 验证通过，正在解锁手机…"
+                "验证通过，正在解锁手机…"
             } else {
                 ""
             }
         } else {
-            "触控 ID 解锁已取消或失败，可点击重试"
+            "解锁已取消或失败，请重试"
         }
     }
 
@@ -1746,11 +1873,11 @@ impl TrustUiTracker {
                     let note = if !self.locked {
                         ""
                     } else if self.authenticating {
-                        "请使用 Mac 触控 ID 解锁手机…"
+                        "请在电脑上验证身份…"
                     } else if self.bound {
-                        "手机已锁屏，等待触控 ID 验证"
+                        "手机已锁定，请验证身份"
                     } else {
-                        "首次使用需在手机上绑定 Mac 触控 ID"
+                        "首次使用，请在手机上确认绑定这台电脑"
                     };
                     self.emit(on_state, note);
                 }
@@ -1765,7 +1892,7 @@ impl TrustUiTracker {
                         self.bound = true;
                         self.auto_unlock_sent = false;
                         self.maybe_auto_unlock(channel);
-                        self.emit(on_state, "触控 ID 绑定成功");
+                        self.emit(on_state, "跨设备解锁已绑定");
                     } else if ev.code != 0 {
                         self.emit(on_state, &format!("绑定未完成 (code={})", ev.code));
                     }
@@ -1795,7 +1922,7 @@ impl TrustUiTracker {
         {
             self.auto_unlock_sent = true;
             self.authenticating = true;
-            println!("-> mirror requesting Mac Touch ID phone unlock");
+            println!("-> mirror requesting cross-device phone unlock");
             let req = DuoScreenTrust::auth_request(fresh_session_id(), true);
             if let Err(err) = send_control(channel, MSG_TRUST, &req.encode()) {
                 self.authenticating = false;
@@ -1817,7 +1944,12 @@ impl TrustUiTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::TrustUiTracker;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use mc_mirror::wire::MouseAction;
+
+    use super::{TrustUiTracker, mouse_button_state, wait_for_wfd_retry, wfd_reconnect_delay};
 
     #[test]
     fn trust_ui_tracker_keeps_bound_on_transient_status_2_until_confirmed() {
@@ -1842,6 +1974,16 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_auth_keeps_phone_locked_and_allows_retry() {
+        let mut tracker = TrustUiTracker::new(true);
+        tracker.apply_keyguard_lock(true);
+        tracker.authenticating = true;
+        assert_eq!(tracker.apply_auth_event(1), "解锁已取消或失败，请重试");
+        assert!(tracker.locked);
+        assert!(!tracker.authenticating);
+    }
+
+    #[test]
     fn auth_event_zero_keeps_locked_until_keyguard_unlocks_and_sets_unlock_ui_flag() {
         let mut tracker = TrustUiTracker::new(true);
         assert_eq!(tracker.apply_keyguard_lock(true), "手机已锁屏");
@@ -1851,7 +1993,7 @@ mod tests {
         let msg = tracker.apply_auth_event(0);
         assert!(tracker.locked);
         assert!(!tracker.authenticating);
-        assert_eq!(msg, "触控 ID 验证通过，正在解锁手机…");
+        assert_eq!(msg, "验证通过，正在解锁手机…");
 
         assert_eq!(tracker.apply_keyguard_lock(false), "");
         assert!(!tracker.locked);
@@ -1894,5 +2036,27 @@ mod tests {
             crate::receive_probe::parse_synergy_session_id("not-json"),
             0
         );
+    }
+
+    #[test]
+    fn wfd_reconnect_backoff_is_bounded_and_honors_stop() {
+        assert_eq!(wfd_reconnect_delay(0), Duration::from_millis(250));
+        assert_eq!(wfd_reconnect_delay(1), Duration::from_millis(750));
+        assert_eq!(wfd_reconnect_delay(2), Duration::from_millis(1_500));
+        assert_eq!(wfd_reconnect_delay(99), Duration::from_millis(1_500));
+
+        let stop = AtomicBool::new(true);
+        assert!(!wait_for_wfd_retry(&stop, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn desktop_mouse_state_marks_held_buttons() {
+        assert_eq!(mouse_button_state(MouseAction::LeftDown), 1);
+        assert_eq!(mouse_button_state(MouseAction::LeftDoubleClick), 1);
+        assert_eq!(mouse_button_state(MouseAction::Move), 1);
+        assert_eq!(mouse_button_state(MouseAction::LeftUp), 0);
+        assert_eq!(mouse_button_state(MouseAction::RightDown), 512);
+        assert_eq!(mouse_button_state(MouseAction::RightUp), 0);
+        assert_eq!(mouse_button_state(MouseAction::WheelForward), 0);
     }
 }

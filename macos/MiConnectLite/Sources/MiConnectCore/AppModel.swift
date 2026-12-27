@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct TransferItem: Identifiable, Sendable {
     public enum Direction: Sendable {
@@ -147,6 +148,45 @@ public enum RememberedPeerStore {
         saveFile(merged, to: fileURL)
     }
 
+    /// Removes dead `ip:port` endpoints from both `UserDefaults` and `peers.json`
+    /// without re-merging them back in (e.g. after a phone moves to a new DHCP IP).
+    public static func forgetEndpoints(
+        _ unreachableAddresses: [String],
+        in defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) {
+        let dropSet = Set(unreachableAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !dropSet.isEmpty else { return }
+        let current = loadCombined(from: defaults, key: key, fileURL: fileURL)
+        let filtered = current.filter { !dropSet.contains($0.socketAddress) }
+        if filtered.count != current.count {
+            save(filtered, to: defaults, key: key)
+            saveFile(filtered, to: fileURL)
+        }
+    }
+
+    /// Removes any cached entry for `did` whose IP differs from `observedIP`.
+    public static func forgetStaleIP(
+        did: String,
+        observedIP: String,
+        in defaults: UserDefaults = .standard,
+        key: String = defaultKey,
+        fileURL: URL = sharedCacheURL
+    ) {
+        let trimmedDid = did.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIP = observedIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDid.isEmpty, !trimmedIP.isEmpty else { return }
+        let current = loadCombined(from: defaults, key: key, fileURL: fileURL)
+        let filtered = current.filter {
+            $0.did.caseInsensitiveCompare(trimmedDid) != .orderedSame || $0.ip == trimmedIP
+        }
+        if filtered.count != current.count {
+            save(filtered, to: defaults, key: key)
+            saveFile(filtered, to: fileURL)
+        }
+    }
+
     public static func merge(
         existing: [DiscoveredPeer],
         fresh: [DiscoveredPeer],
@@ -166,6 +206,11 @@ public final class AppModel: ObservableObject {
     @Published public var deviceName: String {
         didSet { UserDefaults.standard.set(deviceName, forKey: Keys.deviceName) }
     }
+    @Published public var deviceType: UInt8 {
+        didSet { UserDefaults.standard.set(Int(deviceType), forKey: Keys.deviceType) }
+    }
+    @Published public private(set) var deviceIdentityOptions: [RustCore.DeviceIdentityOption]
+    @Published public private(set) var isUpdatingDeviceType = false
     @Published public var inboxDir: String {
         didSet { UserDefaults.standard.set(inboxDir, forKey: Keys.inboxDir) }
     }
@@ -175,12 +220,21 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var notificationSync = UserDefaults.standard.bool(forKey: "mcl.notificationSync")
     @Published public private(set) var notificationStatus = "等待手机连接"
     private let phoneNotifications = PhoneNotificationDelegate()
+    public let customNotifications = CustomNotificationCenter()
+    private var fileNotificationState = RustCore.FileReceiveNotificationState()
+    private var fileNotificationFlushTask: Task<Void, Never>?
 
     func setNotificationSync(_ enabled: Bool) {
         notificationSync = enabled
         UserDefaults.standard.set(enabled, forKey: "mcl.notificationSync")
         notificationStatus = "等待手机连接"
-        if service?.setNotificationSync(enabled) == false { restartService() }
+        if isMediaOpen {
+            // The receiver Mesh is disconnected for media; defer the requested
+            // notification mode until the last media window closes.
+            mediaNotificationModeChanged = true
+        } else if service?.setNotificationSync(enabled) == false {
+            restartService()
+        }
         if enabled {
             userDisconnectedClipboard = false
             maybeAutoConnectClipboard()
@@ -214,14 +268,86 @@ public final class AppModel: ObservableObject {
     @Published public var useAccount: Bool {
         didSet { UserDefaults.standard.set(useAccount, forKey: Keys.useAccount) }
     }
+    @Published public var discoverableByEveryone: Bool {
+        didSet { UserDefaults.standard.set(discoverableByEveryone, forKey: Keys.discoverableByEveryone) }
+    }
     @Published public var dragAutoPopupEnabled: Bool {
         didSet {
             UserDefaults.standard.set(dragAutoPopupEnabled, forKey: Keys.dragAutoPopupEnabled)
             onDragAutoPopupChanged?(dragAutoPopupEnabled)
         }
     }
+    @Published public var selectedTab: RootTab = .transfer {
+        didSet {
+            if selectedTab == .notifications {
+                markNotificationsRead()
+            }
+        }
+    }
+    @Published public var notificationPrefs: NotificationPreferences {
+        didSet {
+            guard !isSyncingNotificationPrefs else { return }
+            isSyncingNotificationPrefs = true
+            defer { isSyncingNotificationPrefs = false }
+            let normalized = (try? RustCore.normalizeNotificationPreferences(notificationPrefs))
+                ?? notificationPrefs
+            if normalized != notificationPrefs {
+                notificationPrefs = normalized
+            }
+            if let data = try? JSONEncoder().encode(notificationPrefs) {
+                UserDefaults.standard.set(data, forKey: Keys.notificationPrefs)
+            }
+            if notificationStyle != notificationPrefs.style {
+                notificationStyle = notificationPrefs.style
+            }
+            let enabled = notificationPrefs.style != .off
+            if notificationsEnabled != enabled {
+                notificationsEnabled = enabled
+            }
+            if notificationPrefs.style != .custom {
+                customNotifications.dismissAll()
+            }
+            if oldValue.requireTransferApproval != notificationPrefs.requireTransferApproval {
+                service?.setTransferApproval(notificationPrefs.requireTransferApproval)
+            }
+        }
+    }
+    @Published public private(set) var notificationHistory = NotificationHistory()
+    @Published public private(set) var unreadNotificationCount = 0
+    @Published public var notificationFilter: NotificationFilter = .all
+    private var isSyncingNotificationPrefs = false
+    private var lastConnectionNotice: (did: String, connected: Bool, at: Date)?
+
+    @Published public var notificationStyle: NotificationStyle {
+        didSet {
+            UserDefaults.standard.set(notificationStyle.rawValue, forKey: Keys.notificationStyle)
+            let enabled = notificationStyle != .off
+            if notificationsEnabled != enabled {
+                notificationsEnabled = enabled
+            }
+            if !isSyncingNotificationPrefs, notificationPrefs.style != notificationStyle {
+                notificationPrefs.style = notificationStyle
+            }
+            if notificationStyle != .custom {
+                customNotifications.dismissAll()
+            }
+        }
+    }
     @Published public var notificationsEnabled: Bool {
-        didSet { UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
+        didSet {
+            UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
+            if !notificationsEnabled {
+                fileNotificationFlushTask?.cancel()
+                fileNotificationFlushTask = nil
+                fileNotificationState = RustCore.FileReceiveNotificationState()
+                customNotifications.dismissAll()
+                if notificationStyle != .off {
+                    notificationStyle = .off
+                }
+            } else if notificationStyle == .off {
+                notificationStyle = .custom
+            }
+        }
     }
     @Published public var mirrorGestureTakeoverEnabled = MirrorGesturePreference.isEnabled {
         didSet { MirrorGesturePreference.setEnabled(mirrorGestureTakeoverEnabled) }
@@ -255,6 +381,9 @@ public final class AppModel: ObservableObject {
     /// Mirror and phone-camera windows both own the phone's media slot and
     /// must pause the same-account Mesh until the last window closes.
     public var isMediaOpen: Bool { isMirrorOpen || isCameraOpen }
+    /// Whether the user changed the notification mode while media was open,
+    /// so the receiver applies that preference when media releases its Mesh.
+    private var mediaNotificationModeChanged = false
     public func hasCamera(for peer: DiscoveredPeer) -> Bool {
         cameras[peer.did]?.isRunning == true
     }
@@ -311,23 +440,19 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private static let sensitivePasteboardTypes: Set<String> = [
-        "org.nspasteboard.ConcealedType",
-        "org.nspasteboard.TransientType",
-        "org.nspasteboard.AutoGeneratedType",
-        "com.xiaomi.universalClipData",
-        "com.agilebits.onepassword",
-    ]
-
     private enum Keys {
         static let deviceName = "mcl.deviceName"
+        static let deviceType = "mcl.deviceType"
         static let inboxDir = "mcl.inboxDir"
         static let inboxDirCustomized = "mcl.inboxDirCustomized"
         static let autoAccept = "mcl.autoAccept"
         static let clipboardEnabled = "mcl.clipboardEnabled"
         static let useAccount = "mcl.useAccount"
+        static let discoverableByEveryone = "mcl.discoverableByEveryone"
         static let dragAutoPopupEnabled = "mcl.dragAutoPopupEnabled"
         static let notificationsEnabled = "mcl.notificationsEnabled"
+        static let notificationStyle = "mcl.notificationStyle"
+        static let notificationPrefs = "mcl.notificationPrefs"
         static let lastUpdateCheck = "mcl.lastUpdateCheck"
         static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
@@ -366,24 +491,51 @@ public final class AppModel: ObservableObject {
             resolvedInbox = storedInbox ?? defaultInbox
         }
 
+        let catalog = try? RustCore.deviceIdentityCatalog()
+        let fallbackOptions: [RustCore.DeviceIdentityOption] = [
+            RustCore.DeviceIdentityOption(
+                deviceType: 14,
+                slug: "macbook",
+                label: "MacBook (14)",
+                phoneCardPreview: "我的 MacBook"
+            )
+        ]
+        self.deviceIdentityOptions = catalog?.options ?? fallbackOptions
+        let defaultDeviceType = catalog?.defaultDeviceType ?? 14
+        let storedDeviceType = defaults.object(forKey: Keys.deviceType) as? Int
+        let initialDeviceType = storedDeviceType.flatMap { UInt8(exactly: $0) } ?? defaultDeviceType
+        let effectiveDeviceType = (try? RustCore.setDeviceIdentity(initialDeviceType)) ?? defaultDeviceType
+
         self.deviceName = defaults.string(forKey: Keys.deviceName) ?? defaultName
+        self.deviceType = effectiveDeviceType
         self.inboxDir = resolvedInbox
         self.autoAccept = defaults.object(forKey: Keys.autoAccept) as? Bool ?? true
         self.clipboardEnabled = defaults.object(forKey: Keys.clipboardEnabled) as? Bool ?? true
         self.useAccount = defaults.object(forKey: Keys.useAccount) as? Bool ?? true
+        self.discoverableByEveryone = defaults.object(forKey: Keys.discoverableByEveryone) as? Bool ?? false
         self.dragAutoPopupEnabled = defaults.object(forKey: Keys.dragAutoPopupEnabled) as? Bool ?? true
-        self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
+        let legacyNotifEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
+        let initialStyle = defaults.string(forKey: Keys.notificationStyle)
+            .flatMap(NotificationStyle.init(rawValue:))
+            ?? (legacyNotifEnabled ? .custom : .off)
+        var initialPrefs = defaults.data(forKey: Keys.notificationPrefs)
+            .flatMap { try? JSONDecoder().decode(NotificationPreferences.self, from: $0) }
+            ?? NotificationPreferences()
+        if defaults.data(forKey: Keys.notificationPrefs) == nil {
+            initialPrefs.style = initialStyle
+        }
+        initialPrefs = (try? RustCore.normalizeNotificationPreferences(initialPrefs)) ?? initialPrefs
+        self.notificationPrefs = initialPrefs
+        self.notificationStyle = initialPrefs.style
+        self.notificationsEnabled = initialPrefs.style != .off
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
 
-        let remembered = RememberedPeerStore.loadCombined(from: defaults, key: Keys.rememberedPeers)
-        if !remembered.isEmpty {
-            let now = Date()
-            self.peers = remembered
-            for peer in remembered {
-                self.peerLastSeen[peer.did] = now
-            }
-        }
+        // Persisted peers are only probe candidates. Showing them before this
+        // launch has discovered or reached them makes offline devices and old
+        // test responders look like currently available phones.
+        self.peers = []
+        self.peerLastSeen = [:]
     }
 
     public func setCustomInboxDir(_ path: String) {
@@ -401,7 +553,10 @@ public final class AppModel: ObservableObject {
         {
             return match
         }
-        return peers.first(where: \.sameAccount) ?? peers.first
+        return peers.first(where: { $0.sameAccount && !$0.isComputer })
+            ?? peers.first(where: { !$0.isComputer })
+            ?? peers.first(where: \.sameAccount)
+            ?? peers.first
     }
 
     public var effectiveClipboardTargetAddress: String? {
@@ -425,14 +580,41 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
-        phoneNotifications.install { [weak self] target in
+        let openPhoneAppFromNotification: (PhoneApplication) -> Void = { [weak self] target in
             guard let self, self.notificationSync, self.useAccount else { return }
             guard let peer = self.peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
-                NotificationHelper.post(title: "无法打开手机应用", body: "请重新连接发送通知的手机")
+                self.dispatchGeneralNotification(
+                    title: "无法打开手机应用",
+                    body: "请重新连接发送通知的手机",
+                    symbol: "exclamationmark.triangle.fill",
+                    accent: .orange
+                )
                 self.refreshPeers()
                 return
             }
             self.openMirror(for: peer, action: .application, application: target)
+        }
+        let revealFilesFromNotification: ([String], String) -> Void = { [weak self] paths, fallbackDir in
+            self?.revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
+        }
+        let copyClipboardFromNotification: (String) -> Void = { [weak self] text in
+            self?.copyTextFromNotification(text)
+        }
+        let openTabFromNotification: (String) -> Void = { [weak self] tab in
+            self?.openTabFromNotification(tab)
+        }
+        phoneNotifications.install(
+            open: openPhoneAppFromNotification,
+            revealFiles: revealFilesFromNotification,
+            copyClipboardText: copyClipboardFromNotification,
+            openTab: openTabFromNotification
+        )
+        customNotifications.onOpenPhoneApp = openPhoneAppFromNotification
+        customNotifications.onRevealFiles = revealFilesFromNotification
+        customNotifications.onCopyClipboardText = copyClipboardFromNotification
+        customNotifications.onOpenTab = openTabFromNotification
+        customNotifications.onRespondFileOffer = { [weak self] offerId, accept in
+            self?.respondFileOffer(offerId: offerId, accept: accept)
         }
         NotificationHelper.requestPermissionIfBundled()
         checkForUpdatesIfDue()
@@ -455,6 +637,8 @@ public final class AppModel: ObservableObject {
             self.wakeObserver = nil
         }
         closeMirror()
+        fileNotificationFlushTask?.cancel()
+        fileNotificationFlushTask = nil
         pollTask?.cancel()
         pollTask = nil
         cancelQrLogin()
@@ -503,10 +687,13 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             externalClipboard: true,
             useAccount: useAccount,
-            port: 0
+            discoverableByEveryone: discoverableByEveryone,
+            port: 0,
+            deviceType: deviceType
         )
         let oldService = service
         service = nil
+        isConnectingClipboard = false
 
         Task.detached {
             oldService?.stop()
@@ -532,6 +719,12 @@ public final class AppModel: ObservableObject {
                     self.lastObservedServiceError = nil
                     self.touchIdAvailable = cap.touchIdAvailable
                     self.hasLocalTrustKey = cap.hasStoredKey
+                    for peer in self.peers where peer.sameAccount {
+                        handle.allowPeerIp(peer.ip)
+                    }
+                    if self.notificationPrefs.requireTransferApproval {
+                        handle.setTransferApproval(true)
+                    }
                     self.maybeAutoConnectClipboard()
                 case let .failure(error):
                     self.serviceStatus = nil
@@ -560,11 +753,20 @@ public final class AppModel: ObservableObject {
         startService()
     }
 
-    public func refreshPeers(timeoutMs: UInt32 = 2000) {
+    public func refreshPeers(timeoutMs: UInt32 = 2000, strict: Bool = false) {
         guard !isDiscovering else { return }
         isDiscovering = true
+        let mergeTtl: TimeInterval? = strict ? 0 : nil
+        // Discovery-only cache entries are not safe to surface across launches:
+        // tests, Docker/virtual adapters and machines that have since left the
+        // LAN can leave responders behind. Only manually confirmed or connected
+        // endpoints remain permanent probe candidates; current-session peers
+        // are still retried through `fresh`.
+        let rememberedVerified = RememberedPeerStore.loadCombined().filter {
+            $0.source != .discovery
+        }
         let fallbackCandidates = RememberedPeerStore.merge(
-            existing: RememberedPeerStore.loadCombined(),
+            existing: rememberedVerified,
             fresh: peers
         )
         let localName = deviceName
@@ -603,13 +805,17 @@ public final class AppModel: ObservableObject {
             }
 
             var probedPeers: [DiscoveredPeer] = []
+            var evictedTargets: [String] = []
             do {
                 let batch = try RustCore.probePeers(
                     targets: plan.targets,
                     deviceName: localName,
-                    timeoutMs: 1500
+                    timeoutMs: 1500,
+                    discovered: mdnsPeers,
+                    cached: fallbackCandidates
                 )
                 probedPeers = batch.peers
+                evictedTargets = batch.evictedTargets
                 for failure in batch.failures {
                     logSwiftFailure("probe", failure)
                 }
@@ -629,14 +835,29 @@ public final class AppModel: ObservableObject {
 
             await MainActor.run {
                 self.isDiscovering = false
+                if !evictedTargets.isEmpty {
+                    let dropSet = Set(evictedTargets)
+                    let droppedDids = self.peers
+                        .filter { dropSet.contains($0.socketAddress) }
+                        .map(\.did)
+                    self.peers.removeAll { dropSet.contains($0.socketAddress) }
+                    for did in droppedDids {
+                        self.peerLastSeen.removeValue(forKey: did)
+                    }
+                    RememberedPeerStore.forgetEndpoints(evictedTargets)
+                }
                 switch finalResult {
                 case let .success(found):
                     self.peers = mergeDiscoveredPeers(
                         existing: self.peers,
                         lastSeen: &self.peerLastSeen,
-                        discovered: found
+                        discovered: found,
+                        ttl: mergeTtl
                     )
                     RememberedPeerStore.saveCombined(self.peers)
+                    for peer in self.peers where peer.sameAccount {
+                        self.service?.allowPeerIp(peer.ip)
+                    }
                     if let pinned = self.pinnedPeerAddress,
                        !self.peers.contains(where: { $0.socketAddress == pinned || $0.did == pinned })
                     {
@@ -648,6 +869,17 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Marks the peer using `address` as `connected` and persists the stronger
+    /// endpoint. Called only after a real connection succeeds.
+    private func rememberConnected(address: String) {
+        guard let index = peers.firstIndex(where: { $0.socketAddress == address }) else { return }
+        if peers[index].source >= .connected {
+            return
+        }
+        peers[index] = peers[index].markedConnected()
+        RememberedPeerStore.saveCombined(peers)
     }
 
     public func selectPeer(_ peer: DiscoveredPeer) {
@@ -704,9 +936,49 @@ public final class AppModel: ObservableObject {
         qrState = .idle
     }
 
-    public func enrollCert(force: Bool = false) {
+    public func deviceIdentityLabel(for type: UInt8) -> String {
+        deviceIdentityOptions.first(where: { $0.deviceType == type })?.label ?? "类型 \(type)"
+    }
+
+    public func deviceIdentityPreview(for type: UInt8) -> String {
+        deviceIdentityOptions.first(where: { $0.deviceType == type })?.phoneCardPreview ?? "类型 \(type)"
+    }
+
+    public func selectDeviceType(_ newType: UInt8) {
+        let effective = (try? RustCore.setDeviceIdentity(newType)) ?? newType
+        if deviceType != effective {
+            deviceType = effective
+        }
+        let label = deviceIdentityLabel(for: effective)
+        let needsEnroll = accountStatus?.loggedIn == true
+            && accountStatus?.deviceType != UInt32(effective)
+        guard needsEnroll else {
+            showBanner("设备标识符已切换为「\(label)」，正在重启服务…", isError: false)
+            restartService()
+            return
+        }
+        isUpdatingDeviceType = true
+        showBanner("正在为「\(label)」签发云端设备证书…", isError: false)
         Task.detached {
-            let result = Result { try RustCore.enrollCert(force: force) }
+            let result = Result { try RustCore.enrollDeviceIdentity(effective, force: true) }
+            await MainActor.run {
+                self.isUpdatingDeviceType = false
+                switch result {
+                case let .success(status):
+                    self.accountStatus = status
+                    self.showBanner("设备标识符已切换为「\(label)」，正在重启服务…", isError: false)
+                    self.restartService()
+                case let .failure(error):
+                    self.showBanner("切换设备标识符失败: \(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    public func enrollCert(force: Bool = false) {
+        let selectedType = deviceType
+        Task.detached {
+            let result = Result { try RustCore.enrollDeviceIdentity(selectedType, force: force) }
             await MainActor.run {
                 switch result {
                 case let .success(status):
@@ -737,6 +1009,17 @@ public final class AppModel: ObservableObject {
     }
 
     public func connectClipboard(to peer: DiscoveredPeer? = nil, silent: Bool = false) {
+        guard !isMediaOpen else {
+            if !silent {
+                showBanner(
+                    clipboardEnabled
+                        ? "投屏期间剪贴板由投屏通道自动同步，退出投屏后可恢复独立连接"
+                        : "当前剪贴板同步已关闭；请在退出投屏后开启",
+                    isError: false
+                )
+            }
+            return
+        }
         guard let service else {
             if !silent {
                 showBanner("请先启动后台服务再连接剪贴板", isError: true)
@@ -773,10 +1056,17 @@ public final class AppModel: ObservableObject {
         Task.detached {
             let result = Result { try service.connectClipboard(peerAddress: targetAddr) }
             await MainActor.run {
+                guard self.service === service else { return }
                 self.isConnectingClipboard = false
                 switch result {
                 case let .success(status):
                     self.serviceStatus = status
+                    // A successful native connection proves this exact endpoint;
+                    // remember it so a later background mDNS round for the same
+                    // DID cannot replace it with a stale address.
+                    if status.peerConnected {
+                        self.rememberConnected(address: targetAddr)
+                    }
                     self.applyClipboardRetry(.connectSucceeded)
                     if !silent {
                         self.showBanner("已连接剪贴板同步通道至 \(targetLabel)", isError: false)
@@ -804,11 +1094,21 @@ public final class AppModel: ObservableObject {
     }
 
     public func disconnectClipboard() {
+        guard !isMediaOpen else {
+            showBanner(
+                clipboardEnabled
+                    ? "投屏期间剪贴板由投屏通道自动同步，退出投屏后可恢复独立连接"
+                    : "投屏期间剪贴板同步处于关闭状态",
+                isError: false
+            )
+            return
+        }
         userDisconnectedClipboard = true
         guard let service else { return }
         Task.detached {
             let result = Result { try service.disconnectClipboard() }
             await MainActor.run {
+                guard self.service === service else { return }
                 if case let .success(status) = result {
                     self.serviceStatus = status
                 }
@@ -866,12 +1166,18 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("已发送 \(report.filesSent) 个文件至 \(report.peerLabel)", isError: false)
-            if notificationsEnabled {
-                NotificationHelper.post(
-                    title: "已发送至小米设备",
-                    body: "\(title)（\(ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file))）"
-                )
-            }
+            customNotifications.clearTransfers(direction: "send")
+            postAppNotification(
+                id: "tx-done-\(UUID().uuidString.prefix(8))",
+                category: .fileSend,
+                title: "已发送至 \(report.peerLabel)",
+                subtitle: "电脑 → 手机传输完成",
+                body: "\(title)（\(ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file))）",
+                symbol: "arrow.up.circle.fill",
+                accent: .green,
+                success: true,
+                action: .openTab(tab: "share")
+            )
         case let .failure(error):
             transfers.insert(
                 TransferItem(
@@ -887,8 +1193,118 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("发送失败: \(error.localizedDescription)", isError: true)
+            customNotifications.clearTransfers(direction: "send")
+            postAppNotification(
+                id: "tx-fail-\(UUID().uuidString.prefix(8))",
+                category: .fileSend,
+                title: "文件发送失败",
+                subtitle: "电脑 → 手机传输中断",
+                body: "\(title)：\(error.localizedDescription)",
+                symbol: "exclamationmark.triangle.fill",
+                accent: .orange,
+                success: false,
+                action: .openTab(tab: "share")
+            )
         }
         return result
+    }
+
+    private func enqueueFileReceiveNotification(path: String, filename: String, bytes: UInt64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        do {
+            let step = try RustCore.pushFileReceiveNotification(
+                state: fileNotificationState,
+                item: RustCore.ReceivedFileItem(path: path, filename: filename, bytes: bytes),
+                now: now
+            )
+            fileNotificationState = step.state
+            scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
+        } catch {
+            logSwiftFailure("coalesce file receive notification", error)
+        }
+    }
+
+    private func scheduleFileNotificationFlush(after delaySecs: Double?) {
+        fileNotificationFlushTask?.cancel()
+        guard let delaySecs else {
+            fileNotificationFlushTask = nil
+            return
+        }
+        let delayMs = max(50, Int((delaySecs * 1000.0).rounded(.up)))
+        fileNotificationFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.flushFileReceiveNotificationIfDue()
+        }
+    }
+
+    private func flushFileReceiveNotificationIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        do {
+            let step = try RustCore.pollFileReceiveNotification(
+                state: fileNotificationState,
+                now: now
+            )
+            fileNotificationState = step.state
+            if let notif = step.notification {
+                let eval = evaluateNotificationPrefs(category: .fileReceive)
+                if eval.categoryEnabled {
+                    recordNotification(
+                        NotificationRecord(
+                            id: notif.notificationId,
+                            category: .fileReceive,
+                            title: notif.title,
+                            subtitle: "点击在访达中定位选中文件",
+                            body: notif.body,
+                            timeLabel: Self.localTimeHHMM(),
+                            success: true,
+                            unread: selectedTab != .notifications,
+                            action: .revealFiles(paths: notif.paths, fallbackDir: notif.fallbackDir),
+                            approval: nil
+                        )
+                    )
+                    if eval.shouldShowPopup {
+                        let playSound = !notif.isUpdate && eval.shouldPlaySound
+                        switch notificationPrefs.style {
+                        case .custom:
+                            customNotifications.postFileReceived(
+                                notif,
+                                duration: Double(eval.effectiveDurationSecs)
+                            )
+                            if playSound {
+                                NotificationHelper.playSound(for: notificationPrefs)
+                            }
+                        case .system:
+                            var sysPrefs = notificationPrefs
+                            if !playSound { sysPrefs.soundEnabled = false }
+                            NotificationHelper.postFileReceived(notif, prefs: sysPrefs)
+                        case .off:
+                            break
+                        }
+                    }
+                }
+            }
+            scheduleFileNotificationFlush(after: step.nextFlushDelaySecs)
+        } catch {
+            logSwiftFailure("flush file receive notification", error)
+        }
+    }
+
+    private func revealReceivedFiles(paths: [String], fallbackDir: String) {
+        guard let target = NotificationHelper.resolveRevealTarget(
+            paths: paths,
+            fallbackDir: fallbackDir,
+            defaultInboxDir: inboxDir
+        ) else {
+            openInboxFolder()
+            return
+        }
+        switch target {
+        case let .selectFiles(urls):
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        case let .openFolder(dirURL):
+            NSWorkspace.shared.open(dirURL)
+        }
     }
 
     public func openInboxFolder() {
@@ -970,6 +1386,13 @@ public final class AppModel: ObservableObject {
         proc.executableURL = helperURL
         var args = ["--name", deviceName, "--label", device?.name ?? target, "--target", target, "--actions", command.line]
         if !useAccount { args.append("--no-account") }
+        // The mirror helper owns the only `00150323` registration while cast
+        // is open and carries clipboard traffic inside that same session.
+        let syncClipboard = clipboardEnabled
+            && useAccount
+            && accountStatus?.certEnrolled == true
+            && !userDisconnectedClipboard
+        if syncClipboard { args.append("--clipboard") }
         proc.arguments = args
         let pipe = Pipe()
         _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -981,7 +1404,9 @@ public final class AppModel: ObservableObject {
         }
         mirrors[key] = proc
         Task { [weak self] in
-            // The status snapshot can lag an in-flight mesh reconnect.
+            // Notification sync uses a TYPE_PAD Mesh; a mirror registers the
+            // same DID as TYPE_COMPUTER. Disconnect the receiver for the whole
+            // media session and let this primary be the only Mesh.
             if let service = self?.service {
                 await Task.detached {
                     do {
@@ -991,6 +1416,7 @@ public final class AppModel: ObservableObject {
                     }
                     try? await Task.sleep(for: .milliseconds(80))
                 }.value
+                self?.isConnectingClipboard = false
             }
             guard let self, self.mirrors[key] === proc else { return }
             do {
@@ -1048,6 +1474,10 @@ public final class AppModel: ObservableObject {
     public func openCamera(device: DiscoveredPeer, cameraId: UInt32? = nil) {
         guard useAccount, device.sameAccount else {
             showBanner("手机相机需要同账号登录", isError: true)
+            return
+        }
+        guard !isMirrorOpen else {
+            showBanner("请先关闭秒享桌面，再打开手机相机", isError: true)
             return
         }
         let key = device.did
@@ -1117,17 +1547,46 @@ public final class AppModel: ObservableObject {
 
     public func closeMirror() {
         for process in mirrors.values where process.isRunning { process.terminate() }
-        mirrors.removeAll()
         for process in cameras.values where process.isRunning { process.terminate() }
-        cameras.removeAll()
-        resumeClipboardAfterMirror()
+        // Let each process's termination handler clear its own entry. Resuming
+        // before the media primary has exited can create a competing Mesh and
+        // make the next cast fail with status 3.
+        if mirrors.values.allSatisfy({ !$0.isRunning })
+            && cameras.values.allSatisfy({ !$0.isRunning })
+        {
+            mirrors.removeAll()
+            cameras.removeAll()
+            resumeClipboardAfterMirror()
+        }
     }
 
     private func resumeClipboardAfterMirror() {
+        let applyDeferredNotificationMode = mediaNotificationModeChanged
+        mediaNotificationModeChanged = false
+        let desiredNotificationSync = notificationSync
         applyClipboardRetry(.resumeAfterMirror)
-        if service != nil {
-            startPollingLoop()
-            maybeAutoConnectClipboard()
+        guard let service else { return }
+        startPollingLoop()
+        Task { [weak self] in
+            await Task.detached {
+                if applyDeferredNotificationMode {
+                    _ = service.setNotificationSync(desiredNotificationSync)
+                }
+                // The media primary has just disappeared. Give the phone a
+                // moment to persist its offline transition and for the
+                // receiver's old connection status to settle before creating
+                // one fresh Mesh.
+                try? await Task.sleep(for: .milliseconds(1100))
+            }.value
+            guard let self, !self.isMediaOpen else { return }
+            let status = await Task.detached {
+                try? service.status()
+            }.value
+            if let status {
+                self.serviceStatus = status
+            }
+            self.isConnectingClipboard = false
+            self.maybeAutoConnectClipboard()
         }
     }
 
@@ -1163,12 +1622,17 @@ public final class AppModel: ObservableObject {
             let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
             guard let self else { return }
             self.updateState = result
-            if automatically, self.notificationsEnabled,
+            if automatically, self.notificationStyle != .off,
                case let .updateAvailable(latest, _, _) = result,
                UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
             {
                 UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
-                NotificationHelper.post(title: "MiConnectLite 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
+                self.dispatchGeneralNotification(
+                    title: "MiConnectLite 有新版本",
+                    body: "版本 \(latest) 已发布，可前往设置下载。",
+                    symbol: "arrow.down.app.fill",
+                    accent: .accent
+                )
             }
         }
     }
@@ -1209,6 +1673,8 @@ public final class AppModel: ObservableObject {
             clipboardEnabled: clipboardEnabled,
             notificationSync: notificationSync,
             serviceRunning: isServiceRunning,
+            // Media owns its primary while open. Never let the receiver create
+            // a second 00150323 registration for the same DID.
             mirrorOpen: isMediaOpen,
             connectingClipboard: isConnectingClipboard,
             userDisconnected: userDisconnectedClipboard,
@@ -1261,7 +1727,7 @@ public final class AppModel: ObservableObject {
         }
         lastPasteboardChangeCount = currentCount
         if let types = pb.types,
-           types.contains(where: { Self.sensitivePasteboardTypes.contains($0.rawValue) })
+           RustCore.hasSensitivePasteboardType(types.map(\.rawValue))
         {
             return
         }
@@ -1377,9 +1843,331 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private static func localTimeHHMM() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: Date())
+    }
+
+    private func peerDisplayName(for did: String) -> String {
+        if let match = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame }),
+           !match.name.isEmpty
+        {
+            return match.name
+        }
+        return did.isEmpty ? "小米设备" : did
+    }
+
+    private func evaluateNotificationPrefs(category: NotificationCategory) -> NotificationEvaluation {
+        do {
+            return try RustCore.evaluateNotification(prefs: notificationPrefs, category: category)
+        } catch {
+            logSwiftFailure("evaluate notification preferences", error)
+            return NotificationEvaluation(
+                categoryEnabled: true,
+                shouldShowPopup: notificationPrefs.style != .off,
+                shouldPlaySound: notificationPrefs.soundEnabled,
+                effectiveDurationSecs: NotificationPreferences.defaultDurationSecs,
+                macosSoundName: nil,
+                customSoundPath: notificationPrefs.customSoundPath
+            )
+        }
+    }
+
+    private func applyNotificationHistoryStep(_ operation: String, _ call: () throws -> NotificationHistoryStep) {
+        do {
+            let step = try call()
+            notificationHistory = step.history
+            unreadNotificationCount = step.unreadCount
+        } catch {
+            logSwiftFailure(operation, error)
+        }
+    }
+
+    private func recordNotification(_ record: NotificationRecord) {
+        applyNotificationHistoryStep("record notification history") {
+            try RustCore.recordNotificationHistory(history: notificationHistory, item: record)
+        }
+    }
+
+    public func markNotificationsRead() {
+        guard unreadNotificationCount > 0 else { return }
+        applyNotificationHistoryStep("mark notifications read") {
+            try RustCore.markAllNotificationsRead(history: notificationHistory)
+        }
+    }
+
+    public func clearResolvedNotifications() {
+        applyNotificationHistoryStep("clear resolved notifications") {
+            try RustCore.clearResolvedNotifications(history: notificationHistory)
+        }
+    }
+
+    public func removeNotificationHistoryItem(id: String) {
+        applyNotificationHistoryStep("remove notification history item") {
+            try RustCore.removeNotificationHistoryItem(history: notificationHistory, id: id)
+        }
+    }
+
+    public func previewNotificationSound() {
+        var previewPrefs = notificationPrefs
+        previewPrefs.soundEnabled = true
+        NotificationHelper.playSound(for: previewPrefs)
+    }
+
+    public func chooseCustomSoundFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.audio]
+        panel.prompt = "选择提示音"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            notificationPrefs.sound = .customFile(url.path)
+            notificationPrefs.soundEnabled = true
+            NotificationHelper.playSound(for: notificationPrefs)
+        }
+    }
+
+    public func adjustNotificationDuration(by delta: Int) {
+        let current = Int(notificationPrefs.durationSecs)
+        let clamped = min(
+            max(current + delta, Int(NotificationPreferences.minDurationSecs)),
+            Int(NotificationPreferences.maxDurationSecs)
+        )
+        notificationPrefs.durationSecs = UInt16(clamped)
+    }
+
+    public func setNotificationDuration(_ secs: UInt16) {
+        notificationPrefs.durationSecs = secs
+    }
+
+    public func resetNotificationDuration() {
+        notificationPrefs.durationSecs = NotificationPreferences.defaultDurationSecs
+    }
+
+    public func respondFileOffer(offerId: UInt64, accept: Bool) {
+        service?.respondFileOffer(offerId: offerId, accept: accept)
+        customNotifications.dismiss(id: "offer-\(offerId)")
+        if let step = try? RustCore.resolveNotificationApproval(
+            history: notificationHistory,
+            offerId: offerId,
+            accepted: accept
+        ) {
+            notificationHistory = step.history
+            unreadNotificationCount = step.unreadCount
+        }
+        showBanner(accept ? "已接受传入文件传输" : "已拒绝传入文件传输", isError: !accept)
+    }
+
+    private func copyTextFromNotification(_ text: String) {
+        applyRemoteClipboardToPasteboard(text)
+        selectedTab = .clipboard
+        showBanner("已复制剪贴板内容", isError: false)
+    }
+
+    private func openTabFromNotification(_ tab: String) {
+        switch tab {
+        case "clipboard": selectedTab = .clipboard
+        case "notifications": selectedTab = .notifications
+        case "account": selectedTab = .account
+        case "settings": selectedTab = .settings
+        default: selectedTab = .transfer
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func executeNotificationAction(_ action: NotificationAction) {
+        switch action {
+        case let .revealFiles(paths, fallbackDir):
+            revealReceivedFiles(paths: paths, fallbackDir: fallbackDir)
+        case let .openPhoneApp(peerDid, _, packageName, appName):
+            let target = PhoneApplication(peerDid: peerDid, package: packageName, name: appName)
+            guard notificationSync, useAccount else {
+                showBanner("请先启用并登录小米账号通知同步", isError: true)
+                return
+            }
+            guard let peer = peers.first(where: { $0.sameAccount && $0.did == target.peerDid }) else {
+                showBanner("未找到对应手机，正在重新扫描…", isError: true)
+                refreshPeers()
+                return
+            }
+            openMirror(for: peer, action: .application, application: target)
+        case let .copyClipboardText(text):
+            copyTextFromNotification(text)
+        case let .openTab(tab):
+            openTabFromNotification(tab)
+        case .approveTransfer:
+            selectedTab = .notifications
+        }
+    }
+
+    private func customAction(from action: NotificationAction?) -> CustomNotificationAction {
+        guard let action else { return .none }
+        switch action {
+        case let .revealFiles(paths, fallbackDir):
+            return .revealFiles(paths: paths, fallbackDir: fallbackDir)
+        case let .openPhoneApp(peerDid, _, packageName, appName):
+            return .openPhoneApp(PhoneApplication(peerDid: peerDid, package: packageName, name: appName))
+        case let .copyClipboardText(text):
+            return .copyClipboardText(text)
+        case let .openTab(tab):
+            return .openTab(tab)
+        case let .approveTransfer(offerId):
+            return .approveTransfer(offerId: offerId)
+        }
+    }
+
+    private func postAppNotification(
+        id: String,
+        category: NotificationCategory,
+        title: String,
+        subtitle: String? = nil,
+        body: String,
+        symbol: String? = nil,
+        accent: CustomNoticeAccent = .accent,
+        success: Bool = false,
+        silent: Bool = false,
+        action: NotificationAction? = nil
+    ) {
+        let eval = evaluateNotificationPrefs(category: category)
+        guard eval.categoryEnabled else { return }
+
+        recordNotification(
+            NotificationRecord(
+                id: id,
+                category: category,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                timeLabel: Self.localTimeHHMM(),
+                success: success,
+                unread: selectedTab != .notifications,
+                action: action,
+                approval: nil
+            )
+        )
+        guard eval.shouldShowPopup else { return }
+
+        let playSound = !silent && eval.shouldPlaySound
+        switch notificationPrefs.style {
+        case .custom:
+            customNotifications.postInfo(
+                id: id,
+                categoryLabel: category.label,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                symbol: symbol ?? category.symbol,
+                accent: accent,
+                action: customAction(from: action),
+                duration: Double(eval.effectiveDurationSecs)
+            )
+            if playSound {
+                NotificationHelper.playSound(for: notificationPrefs)
+            }
+        case .system:
+            var userInfo: [AnyHashable: Any] = [:]
+            switch action {
+            case let .revealFiles(paths, fallbackDir):
+                userInfo[NotificationHelper.fileReceivePathsKey] = paths
+                userInfo[NotificationHelper.fileReceiveFallbackDirKey] = fallbackDir
+            case let .copyClipboardText(text):
+                userInfo[NotificationHelper.copyClipboardTextKey] = text
+            case let .openTab(tab):
+                userInfo[NotificationHelper.openTabKey] = tab
+            case .openPhoneApp, .approveTransfer, .none:
+                break
+            }
+            NotificationHelper.post(
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                prefs: notificationPrefs,
+                silent: !playSound,
+                userInfo: userInfo,
+                identifier: id
+            )
+        case .off:
+            break
+        }
+    }
+
+    private func dispatchGeneralNotification(
+        title: String,
+        body: String,
+        symbol: String = "checkmark.circle.fill",
+        accent: CustomNoticeAccent = .accent
+    ) {
+        postAppNotification(
+            id: "sys-\(UUID().uuidString.prefix(8))",
+            category: .system,
+            title: title,
+            body: body,
+            symbol: symbol,
+            accent: accent
+        )
+    }
+
     private func handleNativeEvent(_ event: NativeEvent) {
         switch event {
-        case let .fileReceived(_, path, filename, bytes, _):
+        case let .fileTransferProgress(transferId, direction, filename, transferredBytes, totalBytes, bytesPerSec):
+            let category: NotificationCategory = direction == "send" ? .fileSend : .fileReceive
+            let eval = evaluateNotificationPrefs(category: category)
+            if notificationPrefs.style == .custom, eval.shouldShowPopup {
+                customNotifications.upsertTransferProgress(
+                    transferId: transferId,
+                    direction: direction,
+                    filename: filename,
+                    transferredBytes: transferredBytes,
+                    totalBytes: totalBytes,
+                    bytesPerSec: bytesPerSec
+                )
+            }
+        case let .fileTransferApprovalRequested(offerId, peerDid, senderName, fileCount, totalBytes, summary):
+            let sender = senderName.isEmpty ? peerDisplayName(for: peerDid) : senderName
+            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+            let title = "\(sender) 请求发送文件"
+            let subtitle = "需要电脑端批准（共 \(fileCount) 项）"
+            let body = "\(summary)（\(sizeText)）"
+            recordNotification(
+                NotificationRecord(
+                    id: "offer-\(offerId)",
+                    category: .fileApproval,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    timeLabel: Self.localTimeHHMM(),
+                    success: false,
+                    unread: selectedTab != .notifications,
+                    action: .approveTransfer(offerId: offerId),
+                    approval: .pending
+                )
+            )
+            customNotifications.postApproval(
+                offerId: offerId,
+                title: title,
+                subtitle: subtitle,
+                body: body
+            )
+            let approvalEval = evaluateNotificationPrefs(category: .fileApproval)
+            if approvalEval.shouldPlaySound {
+                NotificationHelper.playSound(for: notificationPrefs)
+            }
+            if notificationPrefs.style == .system {
+                NotificationHelper.post(
+                    title: title,
+                    subtitle: "点击打开通知列表批准或拒绝",
+                    body: body,
+                    prefs: notificationPrefs,
+                    silent: true,
+                    userInfo: [NotificationHelper.openTabKey: "notifications"],
+                    identifier: "offer-\(offerId)"
+                )
+            }
+        case let .fileReceived(streamId, path, filename, bytes, _):
+            customNotifications.clearTransferProgress(id: "rx-\(streamId)")
             transfers.insert(
                 TransferItem(
                     direction: .incoming,
@@ -1393,13 +2181,11 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
-            if notificationsEnabled {
-                NotificationHelper.post(
-                    title: "收到小米互传文件",
-                    body: "\(filename)（\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))）"
-                )
+            if evaluateNotificationPrefs(category: .fileReceive).categoryEnabled {
+                enqueueFileReceiveNotification(path: path, filename: filename, bytes: bytes)
             }
         case let .fileReceiveFailed(streamId, error):
+            customNotifications.clearTransferProgress(id: "rx-\(streamId)")
             transfers.insert(
                 TransferItem(
                     direction: .incoming,
@@ -1414,6 +2200,17 @@ public final class AppModel: ObservableObject {
             )
             trimHistory()
             showBanner("接收文件失败: \(error)", isError: true)
+            postAppNotification(
+                id: "rx-fail-\(streamId)-\(UUID().uuidString.prefix(6))",
+                category: .fileReceive,
+                title: "文件接收失败",
+                subtitle: "手机 → 电脑传输中断",
+                body: error,
+                symbol: "exclamationmark.triangle.fill",
+                accent: .orange,
+                success: false,
+                action: .openTab(tab: "share")
+            )
         case let .notificationSyncState(state, count, message):
             if state == "active" { refreshNotificationPermission() }
             notificationStatus = switch state {
@@ -1447,12 +2244,59 @@ public final class AppModel: ObservableObject {
             } else {
                 nil
             }
-            phoneNotifications.post(
-                target: PhoneApplication(peerDid: peerDid, package: package, name: name),
-                title: title,
-                subtitle: subtitle,
-                body: content
-            )
+            let target = PhoneApplication(peerDid: peerDid, package: package, name: name)
+            let displayTitle = title.isEmpty ? (target.name.isEmpty ? "手机通知" : target.name) : title
+            let recordId = "phone-\(peerDid)-\(package)-\(UUID().uuidString.prefix(8))"
+            let eval = evaluateNotificationPrefs(category: .phoneMessage)
+            if eval.categoryEnabled {
+                recordNotification(
+                    NotificationRecord(
+                        id: recordId,
+                        category: .phoneMessage,
+                        title: displayTitle,
+                        subtitle: subtitle,
+                        body: content,
+                        timeLabel: Self.localTimeHHMM(),
+                        success: false,
+                        unread: selectedTab != .notifications,
+                        action: .openPhoneApp(
+                            peerDid: peerDid,
+                            peerAddr: "",
+                            packageName: package,
+                            appName: name
+                        ),
+                        approval: nil
+                    )
+                )
+                if eval.shouldShowPopup {
+                    switch notificationPrefs.style {
+                    case .custom:
+                        customNotifications.postPhoneNotification(
+                            id: recordId,
+                            target: target,
+                            title: title,
+                            subtitle: subtitle,
+                            body: content,
+                            duration: Double(eval.effectiveDurationSecs)
+                        )
+                        if eval.shouldPlaySound {
+                            NotificationHelper.playSound(for: notificationPrefs)
+                        }
+                    case .system:
+                        var sysPrefs = notificationPrefs
+                        if !eval.shouldPlaySound { sysPrefs.soundEnabled = false }
+                        phoneNotifications.post(
+                            target: target,
+                            title: title,
+                            subtitle: subtitle,
+                            body: content,
+                            prefs: sysPrefs
+                        )
+                    case .off:
+                        break
+                    }
+                }
+            }
         case let .clipboardReceived(sourceDid, preview, charCount, text):
             applyRemoteClipboardToPasteboard(text)
             clipboardLogs.insert(
@@ -1465,17 +2309,41 @@ public final class AppModel: ObservableObject {
                 at: 0
             )
             trimHistory()
+            let peerLabel = peerDisplayName(for: sourceDid)
+            postAppNotification(
+                id: "clip-rx-\(UUID().uuidString.prefix(8))",
+                category: .clipboard,
+                title: "收到剪贴板 · \(peerLabel)",
+                subtitle: "共 \(charCount) 字 · 点击复制并查看",
+                body: preview,
+                symbol: "doc.on.clipboard.fill",
+                accent: .green,
+                success: true,
+                action: .copyClipboardText(text: text)
+            )
         case let .clipboardSent(sequence, channel, preview):
+            let detail = preview.isEmpty ? "已推送本地剪贴板更新" : preview
             clipboardLogs.insert(
                 ClipboardLogItem(
                     direction: .outgoing,
                     summary: "同步至手机（\(channel) #\(sequence)）",
-                    detail: preview.isEmpty ? "已推送本地剪贴板更新" : preview,
+                    detail: detail,
                     timestamp: Date()
                 ),
                 at: 0
             )
             trimHistory()
+            postAppNotification(
+                id: "clip-tx-\(sequence)-\(UUID().uuidString.prefix(6))",
+                category: .clipboard,
+                title: "剪贴板已同步至手机",
+                subtitle: "点击复制该条内容",
+                body: detail,
+                symbol: "doc.on.clipboard.fill",
+                accent: .accent,
+                success: false,
+                action: .copyClipboardText(text: detail)
+            )
         case .meshSynced, .serverStarted, .unknown:
             break
         case let .trustAuthRequest(requestId, operation, peerDid, payloadHex):
@@ -1485,14 +2353,61 @@ public final class AppModel: ObservableObject {
                 peerDid: peerDid,
                 payloadHex: payloadHex
             )
-        case let .peerConnected(peerDid, peerAddr, sameAccount):
-            upsertObservedPeer(did: peerDid, socketAddress: peerAddr, sameAccount: sameAccount)
+        case let .peerConnected(peerDid, peerAddr, sameAccount, deviceType):
+            upsertObservedPeer(
+                did: peerDid,
+                socketAddress: peerAddr,
+                sameAccount: sameAccount,
+                deviceType: deviceType
+            )
+            let now = Date()
+            let dup = lastConnectionNotice.map {
+                $0.did.caseInsensitiveCompare(peerDid) == .orderedSame
+                    && $0.connected
+                    && now.timeIntervalSince($0.at) < 2.0
+            } ?? false
+            if !dup {
+                lastConnectionNotice = (peerDid, true, now)
+                let peerLabel = peerDisplayName(for: peerDid)
+                postAppNotification(
+                    id: "conn-up-\(peerDid)-\(UUID().uuidString.prefix(6))",
+                    category: .connection,
+                    title: "设备已连接 · \(peerLabel)",
+                    subtitle: sameAccount ? "同账号设备已连上" : "局域网设备已连上",
+                    body: "设备 ID：\(peerDid)，点击查看设备列表",
+                    symbol: "iphone.radiowaves.left.and.right",
+                    accent: .green,
+                    success: true,
+                    action: .openTab(tab: "share")
+                )
+            }
         case let .eventsDropped(count):
             print("<- Swift event queue dropped \(count) older event(s)")
             showBanner("事件队列积压：已丢弃 \(count) 条旧事件，请查看日志或重试", isError: true)
-        case .peerDisconnected:
+        case let .peerDisconnected(peerDid):
             applyClipboardRetry(.peerDisconnected)
             maybeAutoConnectClipboard()
+            let now = Date()
+            let dup = lastConnectionNotice.map {
+                $0.did.caseInsensitiveCompare(peerDid) == .orderedSame
+                    && !$0.connected
+                    && now.timeIntervalSince($0.at) < 2.0
+            } ?? false
+            if !dup {
+                lastConnectionNotice = (peerDid, false, now)
+                let peerLabel = peerDisplayName(for: peerDid)
+                postAppNotification(
+                    id: "conn-down-\(peerDid)-\(UUID().uuidString.prefix(6))",
+                    category: .connection,
+                    title: "设备已断开 · \(peerLabel)",
+                    subtitle: "远端连接已断开",
+                    body: "设备 ID：\(peerDid)，点击前往互传页检查状态",
+                    symbol: "iphone.slash",
+                    accent: .orange,
+                    success: false,
+                    action: .openTab(tab: "share")
+                )
+            }
             if !isMediaOpen {
                 refreshPeers(timeoutMs: 1500)
             }
@@ -1589,29 +2504,56 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func upsertObservedPeer(did: String, socketAddress: String, sameAccount: Bool) {
+    private func upsertObservedPeer(
+        did: String,
+        socketAddress: String,
+        sameAccount: Bool,
+        deviceType: UInt8? = nil
+    ) {
         guard !did.isEmpty else { return }
         let parts = socketAddress.split(separator: ":", maxSplits: 1)
         let observedIP = parts.count == 2 ? String(parts[0]) : nil
+        if sameAccount, let observedIP, !observedIP.isEmpty {
+            service?.allowPeerIp(observedIP)
+        }
         // `PeerConnected` from an inbound phone-initiated Hello carries the
         // phone's ephemeral UDP source port, NOT its Lyra mDNS listening port.
-        // Never overwrite a discovered listening port (or persist an unverified
-        // inbound port) with `socketAddress`; trigger discovery instead when we
-        // do not yet have a dialable endpoint or the peer's IP changed.
-        if let existing = peers.first(where: { $0.did == did })
-            ?? RememberedPeerStore.loadCombined().first(where: { $0.did == did })
+        // Never overwrite a discovered listening port with `socketAddress`.
+        // Conversely, if the phone is now connecting from a DIFFERENT IP than
+        // our cached entry, the cached IP is stale (DHCP changed) — evict it
+        // immediately instead of re-inserting a dead address into `self.peers`.
+        if let observedIP, !observedIP.isEmpty {
+            let hasStaleLive = peers.contains {
+                $0.did.caseInsensitiveCompare(did) == .orderedSame && $0.ip != observedIP
+            }
+            if hasStaleLive {
+                peers.removeAll {
+                    $0.did.caseInsensitiveCompare(did) == .orderedSame && $0.ip != observedIP
+                }
+                peerLastSeen.removeValue(forKey: did)
+            }
+            RememberedPeerStore.forgetStaleIP(did: did, observedIP: observedIP)
+        }
+        if var existing = peers.first(where: { $0.did.caseInsensitiveCompare(did) == .orderedSame })
+            ?? RememberedPeerStore.loadCombined().first(where: {
+                $0.did.caseInsensitiveCompare(did) == .orderedSame
+            })
         {
+            if let observedIP, !observedIP.isEmpty, observedIP != existing.ip {
+                if !isMediaOpen {
+                    refreshPeers(timeoutMs: 1500)
+                }
+                return
+            }
+            if let deviceType, existing.deviceType == nil {
+                existing.deviceType = deviceType
+            }
             peerLastSeen[did] = Date()
-            if !peers.contains(where: { $0.did == did }) {
-                peers = mergeDiscoveredPeers(
-                    existing: peers,
-                    lastSeen: &peerLastSeen,
-                    discovered: [existing]
-                )
-            }
-            if let observedIP, !observedIP.isEmpty, observedIP != existing.ip, !isMediaOpen {
-                refreshPeers(timeoutMs: 1500)
-            }
+            peers = mergeDiscoveredPeers(
+                existing: peers,
+                lastSeen: &peerLastSeen,
+                discovered: [existing]
+            )
             maybeAutoConnectClipboard()
             return
         }

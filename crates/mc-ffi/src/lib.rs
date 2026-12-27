@@ -18,7 +18,8 @@ use mc_daemon::config::Config;
 use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorOptions};
 use mc_daemon::native_send::{
     SendOptions, default_peer_cache_path, discover_peer, discover_peers, load_cached_peers,
-    probe_peer_hello, save_cached_peers, send_files, try_load_cached_peers, write_cached_peers,
+    probe_peer_hello, save_cached_peers, send_files_with_progress, try_load_cached_peers,
+    write_cached_peers,
 };
 use mc_daemon::receive_probe::{
     OfferMode, ReceiveOptions, ServiceCommand, notification_config_path, run_with_stop_and_commands,
@@ -26,6 +27,7 @@ use mc_daemon::receive_probe::{
 use mc_identity::account::{AccountMaterial, StoredAccount};
 use mc_identity::cloud_cert::{
     CloudSession, DEFAULT_CLOUD_ORIGIN, IdentityCertBundle, enroll_device_certs,
+    enroll_device_certs_with_type,
 };
 use mc_identity::passport::{
     PASSPORT_ORIGIN, QrLoginSession, generate_passport_device_id, poll_qr_login, start_qr_login,
@@ -121,6 +123,8 @@ struct MirrorStartRequest {
     trust_rsa_pub_pkcs1_hex: Option<String>,
     #[serde(default)]
     touch_id_available: bool,
+    #[serde(default)]
+    sync_clipboard: bool,
 }
 
 fn default_mirror_width() -> u32 {
@@ -138,6 +142,7 @@ struct AccountStatusDto {
     user_id_masked: Option<String>,
     uid_hash_hex: String,
     cert_enrolled: bool,
+    device_type: Option<u32>,
     did_short: Option<String>,
     did_long: Option<String>,
     account_path: String,
@@ -182,7 +187,11 @@ struct ServiceConfigRequest {
     #[serde(default = "default_true")]
     use_account: bool,
     #[serde(default)]
+    discoverable_by_everyone: bool,
+    #[serde(default)]
     port: u16,
+    #[serde(default)]
+    device_type: Option<u8>,
 }
 
 fn default_device_name() -> String {
@@ -228,15 +237,21 @@ fn account_status_value() -> Result<Value, String> {
         Err(_) => (false, "none".to_owned(), None, "0000".to_owned()),
     };
 
-    let (cert_enrolled, did_short, did_long) = match IdentityCertBundle::load(&cert_path) {
-        Ok(bundle) => {
-            if uid_hash == "0000" {
-                uid_hash.clone_from(&bundle.uid_hash_hex);
+    let (cert_enrolled, device_type, did_short, did_long) =
+        match IdentityCertBundle::load(&cert_path) {
+            Ok(bundle) => {
+                if uid_hash == "0000" {
+                    uid_hash.clone_from(&bundle.uid_hash_hex);
+                }
+                (
+                    true,
+                    Some(bundle.device_type),
+                    Some(bundle.did_short),
+                    Some(bundle.did_long),
+                )
             }
-            (true, Some(bundle.did_short), Some(bundle.did_long))
-        }
-        Err(_) => (false, None, None),
-    };
+            Err(_) => (false, None, None, None),
+        };
 
     let dto = AccountStatusDto {
         logged_in,
@@ -244,6 +259,7 @@ fn account_status_value() -> Result<Value, String> {
         user_id_masked,
         uid_hash_hex: uid_hash,
         cert_enrolled,
+        device_type,
         did_short,
         did_long,
         account_path: account_path.display().to_string(),
@@ -291,13 +307,15 @@ fn qr_login_poll_value(session_json: &str, auto_enroll: bool) -> Result<Value, S
 
     if auto_enroll {
         let cert_path = IdentityCertBundle::default_path();
-        let existing_same_user =
-            IdentityCertBundle::load(&cert_path).is_ok_and(|b| b.user_id == stored.user_id);
-        if !existing_same_user {
+        let expected_type = u32::from(mc_proto::platform::lyra_device_type());
+        let existing_matches = IdentityCertBundle::load(&cert_path)
+            .is_ok_and(|b| b.user_id == stored.user_id && b.device_type == expected_type);
+        if !existing_matches {
             let cloud_session =
                 CloudSession::from_stored_account(&account_path).map_err(|e| e.to_string())?;
-            let bundle = enroll_device_certs(DEFAULT_CLOUD_ORIGIN, &cloud_session)
-                .map_err(|e| e.to_string())?;
+            let bundle =
+                enroll_device_certs_with_type(DEFAULT_CLOUD_ORIGIN, &cloud_session, expected_type)
+                    .map_err(|e| e.to_string())?;
             bundle.save(&cert_path).map_err(|e| e.to_string())?;
         }
     }
@@ -382,6 +400,17 @@ enum PeerRequest {
         targets: Vec<String>,
         device_name: String,
         timeout_ms: u32,
+        #[serde(default)]
+        discovered: Vec<mc_core::peers::DiscoveredPeer>,
+        #[serde(default)]
+        cached: Vec<mc_core::peers::DiscoveredPeer>,
+    },
+    /// Probes one manually entered `IP:port` and marks a response as `manual`
+    /// so later discovery rounds cannot displace it.
+    ProbeManual {
+        target: String,
+        device_name: String,
+        timeout_ms: u32,
     },
 }
 
@@ -431,7 +460,17 @@ fn peer_request_value(input: &str) -> Result<Value, String> {
             targets,
             device_name,
             timeout_ms,
-        } => probe_peers_value(&targets, &device_name, timeout_ms)?,
+            discovered,
+            cached,
+        } => probe_peers_value(&targets, &device_name, timeout_ms, &discovered, &cached)?,
+        PeerRequest::ProbeManual {
+            target,
+            device_name,
+            timeout_ms,
+        } => {
+            let peer = probe_manual_peer_value(&target, &device_name, timeout_ms)?;
+            serde_json::to_value(peer).map_err(|e| e.to_string())?
+        }
     };
     Ok(value)
 }
@@ -448,6 +487,9 @@ enum ClipboardPolicyRequest {
         state: mc_core::clipboard::ClipboardRetryState,
         conditions: mc_core::clipboard::AutoConnectConditions,
         now: f64,
+    },
+    HasSensitiveType {
+        types: Vec<String>,
     },
 }
 
@@ -472,6 +514,303 @@ fn clipboard_policy_request_value(input: &str) -> Result<Value, String> {
             now,
         ))
         .map_err(|e| e.to_string()),
+        ClipboardPolicyRequest::HasSensitiveType { types } => Ok(Value::Bool(
+            mc_core::clipboard::has_sensitive_pasteboard_type(&types),
+        )),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum UpdateRequest {
+    Compare {
+        lhs: String,
+        rhs: String,
+    },
+    Evaluate {
+        status: u16,
+        body: String,
+        current_version: String,
+    },
+}
+
+fn update_request_value(input: &str) -> Result<Value, String> {
+    let request: UpdateRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        UpdateRequest::Compare { lhs, rhs } => {
+            let cmp = match mc_core::update::compare_versions(&lhs, &rhs) {
+                std::cmp::Ordering::Less => -1_i32,
+                std::cmp::Ordering::Equal => 0_i32,
+                std::cmp::Ordering::Greater => 1_i32,
+            };
+            Ok(Value::from(cmp))
+        }
+        UpdateRequest::Evaluate {
+            status,
+            body,
+            current_version,
+        } => serde_json::to_value(mc_core::update::evaluate_release_response(
+            status,
+            &body,
+            &current_version,
+        ))
+        .map_err(|e| e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum FileNotificationRequest {
+    Push {
+        state: mc_core::file_notification::FileReceiveNotificationState,
+        item: mc_core::file_notification::ReceivedFileItem,
+        now: f64,
+    },
+    Poll {
+        state: mc_core::file_notification::FileReceiveNotificationState,
+        now: f64,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileNotificationResponse {
+    state: mc_core::file_notification::FileReceiveNotificationState,
+    notification: Option<mc_core::file_notification::FileReceiveNotification>,
+    next_flush_delay_secs: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum NotificationCenterRequest {
+    NormalizePrefs {
+        prefs: mc_core::notification_center::NotificationPreferences,
+    },
+    Evaluate {
+        prefs: mc_core::notification_center::NotificationPreferences,
+        category: mc_core::notification_center::NotificationCategory,
+    },
+    HistoryRecord {
+        history: mc_core::notification_center::NotificationHistory,
+        item: mc_core::notification_center::NotificationRecord,
+    },
+    HistoryMarkAllRead {
+        history: mc_core::notification_center::NotificationHistory,
+    },
+    HistoryResolveApproval {
+        history: mc_core::notification_center::NotificationHistory,
+        offer_id: u64,
+        accepted: bool,
+    },
+    HistoryClearResolved {
+        history: mc_core::notification_center::NotificationHistory,
+    },
+    HistoryRemove {
+        history: mc_core::notification_center::NotificationHistory,
+        id: String,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+struct NotificationEvaluateResponse {
+    category_enabled: bool,
+    should_show_popup: bool,
+    should_play_sound: bool,
+    effective_duration_secs: u16,
+    macos_sound_name: Option<&'static str>,
+    custom_sound_path: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+struct NotificationHistoryResponse {
+    history: mc_core::notification_center::NotificationHistory,
+    unread_count: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum DeviceIdentityRequest {
+    Options,
+    Set {
+        #[serde(rename = "deviceType")]
+        device_type: u8,
+    },
+    Enroll {
+        #[serde(rename = "deviceType")]
+        device_type: u8,
+        #[serde(default)]
+        force: bool,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceIdentityOptionDto {
+    device_type: u8,
+    slug: &'static str,
+    label: &'static str,
+    phone_card_preview: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceIdentityCatalogDto {
+    default_device_type: u8,
+    active_device_type: u8,
+    options: Vec<DeviceIdentityOptionDto>,
+}
+
+fn device_identity_request_value(input: &str) -> Result<Value, String> {
+    let request: DeviceIdentityRequest = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        DeviceIdentityRequest::Options => {
+            let options = mc_proto::platform::COMPUTER_DEVICE_IDENTITIES
+                .iter()
+                .map(|opt| DeviceIdentityOptionDto {
+                    device_type: opt.device_type,
+                    slug: opt.slug,
+                    label: opt.label,
+                    phone_card_preview: opt.phone_card_preview,
+                })
+                .collect();
+            serde_json::to_value(DeviceIdentityCatalogDto {
+                default_device_type: mc_proto::platform::default_lyra_device_type(),
+                active_device_type: mc_proto::platform::lyra_device_type(),
+                options,
+            })
+            .map_err(|e| e.to_string())
+        }
+        DeviceIdentityRequest::Set { device_type } => {
+            let effective = mc_proto::platform::set_lyra_device_type(device_type);
+            Ok(json!({ "activeDeviceType": effective }))
+        }
+        DeviceIdentityRequest::Enroll { device_type, force } => {
+            let effective = mc_proto::platform::set_lyra_device_type(device_type);
+            let target_type = u32::from(effective);
+            let cert_path = IdentityCertBundle::default_path();
+            if cert_path.exists()
+                && !force
+                && let Ok(bundle) = IdentityCertBundle::load(&cert_path)
+                && bundle.device_type == target_type
+            {
+                return account_status_value();
+            }
+            let session = CloudSession::from_stored_account(&StoredAccount::default_path())
+                .map_err(|e| e.to_string())?;
+            let bundle = enroll_device_certs_with_type(DEFAULT_CLOUD_ORIGIN, &session, target_type)
+                .map_err(|e| e.to_string())?;
+            bundle.save(&cert_path).map_err(|e| e.to_string())?;
+            account_status_value()
+        }
+    }
+}
+
+fn file_notification_request_value(input: &str) -> Result<Value, String> {
+    let request: FileNotificationRequest =
+        serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        FileNotificationRequest::Push {
+            mut state,
+            item,
+            now,
+        } => {
+            state.push(item, now);
+            let next_flush_delay_secs = state.next_flush_delay_secs(now);
+            serde_json::to_value(FileNotificationResponse {
+                state,
+                notification: None,
+                next_flush_delay_secs,
+            })
+            .map_err(|e| e.to_string())
+        }
+        FileNotificationRequest::Poll { mut state, now } => {
+            let notification = state.poll(now);
+            let next_flush_delay_secs = state.next_flush_delay_secs(now);
+            serde_json::to_value(FileNotificationResponse {
+                state,
+                notification,
+                next_flush_delay_secs,
+            })
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn notification_center_request_value(input: &str) -> Result<Value, String> {
+    let request: NotificationCenterRequest =
+        serde_json::from_str(input).map_err(|e| e.to_string())?;
+    match request {
+        NotificationCenterRequest::NormalizePrefs { prefs } => {
+            serde_json::to_value(prefs.normalized()).map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::Evaluate { prefs, category } => {
+            let macos_sound_name = match &prefs.sound {
+                mc_core::notification_center::NotificationSound::System(preset) => {
+                    Some(preset.macos_sound_name())
+                }
+                mc_core::notification_center::NotificationSound::CustomFile(_) => None,
+            };
+            serde_json::to_value(NotificationEvaluateResponse {
+                category_enabled: prefs.is_category_enabled(category),
+                should_show_popup: prefs.should_show_popup(category),
+                should_play_sound: prefs.should_play_sound(category),
+                effective_duration_secs: prefs.effective_duration_secs(),
+                macos_sound_name,
+                custom_sound_path: prefs.custom_sound_path().map(str::to_owned),
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryRecord { mut history, item } => {
+            history.record(item);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryMarkAllRead { mut history } => {
+            history.mark_all_read();
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryResolveApproval {
+            mut history,
+            offer_id,
+            accepted,
+        } => {
+            history.resolve_approval(offer_id, accepted);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryClearResolved { mut history } => {
+            history.clear_resolved();
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
+        NotificationCenterRequest::HistoryRemove { mut history, id } => {
+            history.remove(&id);
+            let unread_count = history.unread_count();
+            serde_json::to_value(NotificationHistoryResponse {
+                history,
+                unread_count,
+            })
+            .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -505,6 +844,31 @@ fn probe_peer_value(
     serde_json::to_value(peer).map_err(|e| e.to_string())
 }
 
+/// Probes a manually entered address and keeps the result as `manual`.
+///
+/// The returned JSON is one peer object, unlike `probe` which reports a batch.
+fn probe_manual_peer_value(
+    peer_addr_raw: &str,
+    device_name: &str,
+    timeout_ms: u32,
+) -> Result<mc_core::peers::DiscoveredPeer, String> {
+    let peer = parse_peer_socket_address(peer_addr_raw)?;
+    let (did, bundle) = resolve_local_identity(true)?;
+    let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
+    let name = if device_name.trim().is_empty() {
+        "MiConnectLite"
+    } else {
+        device_name.trim()
+    };
+    let mut probed =
+        probe_peer_hello(did, name, peer, local_hash, timeout).map_err(|e| e.to_string())?;
+    // The user typed this address, and the peer just answered a `Hello` probe,
+    // so this endpoint outranks unverified mDNS refreshes for the same DID.
+    mc_core::peers::PeerSource::mark_manual(&mut probed);
+    Ok(probed)
+}
+
 fn parse_peer_socket_address(raw: &str) -> Result<SocketAddr, String> {
     raw.trim()
         .parse()
@@ -515,21 +879,50 @@ fn probe_peers_value(
     targets: &[String],
     device_name: &str,
     timeout_ms: u32,
+    discovered: &[mc_core::peers::DiscoveredPeer],
+    cached_hint: &[mc_core::peers::DiscoveredPeer],
 ) -> Result<Value, String> {
     if targets.is_empty() {
-        return Ok(json!({"peers": [], "failures": []}));
+        return Ok(json!({"peers": [], "failures": [], "evicted_targets": []}));
     }
     let (did, bundle) = resolve_local_identity(true)?;
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
     let (peers, mut failures) =
         mc_daemon::native_send::probe_peers_batch(did, device_name, targets, local_hash, timeout);
+
+    let cache_path = default_peer_cache_path();
+    let mut disk_cached = load_cached_peers(&cache_path);
+    let combined_cached = if cached_hint.is_empty() {
+        disk_cached.clone()
+    } else {
+        mc_core::peers::remembered(disk_cached.clone(), cached_hint.to_vec(), None)
+    };
+    let mut fresh_all = discovered.to_vec();
+    fresh_all.extend(peers.iter().cloned());
+    let evicted_targets = mc_core::peers::evictable_probe_targets(
+        targets,
+        &peers,
+        &failures,
+        &fresh_all,
+        &combined_cached,
+    );
+    if !evicted_targets.is_empty()
+        && mc_core::peers::prune_unreachable_endpoints(&mut disk_cached, &evicted_targets) > 0
+        && let Err(error) = write_cached_peers(&cache_path, &disk_cached)
+    {
+        failures.push(format!("prune peer cache: {error}"));
+    }
     if !peers.is_empty()
-        && let Err(error) = save_cached_peers(&default_peer_cache_path(), &peers)
+        && let Err(error) = save_cached_peers(&cache_path, &peers)
     {
         failures.push(format!("save peer cache: {error}"));
     }
-    Ok(json!({"peers": peers, "failures": failures}))
+    Ok(json!({
+        "peers": peers,
+        "failures": failures,
+        "evicted_targets": evicted_targets,
+    }))
 }
 
 fn probe_cached_peer_fallback(
@@ -568,6 +961,41 @@ fn probe_cached_peer_fallback(
     None
 }
 
+type ActiveServiceSink = (
+    std::sync::Weak<Mutex<VecDeque<NativeEvent>>>,
+    std::sync::Weak<Mutex<ServiceState>>,
+    std::sync::Weak<AtomicU64>,
+);
+
+static ACTIVE_SERVICE_SINK: Mutex<Option<ActiveServiceSink>> = Mutex::new(None);
+
+fn register_active_service_sink(
+    events: &Arc<Mutex<VecDeque<NativeEvent>>>,
+    state: &Arc<Mutex<ServiceState>>,
+    event_seq: &Arc<AtomicU64>,
+) {
+    if let Ok(mut guard) = ACTIVE_SERVICE_SINK.lock() {
+        *guard = Some((
+            Arc::downgrade(events),
+            Arc::downgrade(state),
+            Arc::downgrade(event_seq),
+        ));
+    }
+}
+
+fn emit_to_active_service(event: NativeEvent) {
+    let sink = ACTIVE_SERVICE_SINK
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some((events, state, seq)) = sink
+        && let (Some(events), Some(state), Some(seq)) =
+            (events.upgrade(), state.upgrade(), seq.upgrade())
+    {
+        push_event(&events, &state, &seq, event);
+    }
+}
+
 fn send_files_value(request_json: &str) -> Result<Value, String> {
     let req: SendFilesRequest = serde_json::from_str(request_json)
         .map_err(|e| format!("invalid send request JSON: {e}"))?;
@@ -602,14 +1030,28 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
 
     let files: Vec<PathBuf> = req.files.into_iter().map(PathBuf::from).collect();
     let timeout = Duration::from_secs(req.timeout_secs.clamp(10, 600));
-    let mut attempt = send_files(&SendOptions {
-        identity: did,
-        name: req.device_name.clone(),
-        peer: peer_addr,
-        files: files.clone(),
-        timeout,
-        identity_bundle: bundle.clone(),
-    });
+    let send_id = format!("tx-{}", mc_daemon::now_millis());
+    let mut emit_progress = |filename: &str, transferred: u64, total: u64, rate: u64| {
+        emit_to_active_service(NativeEvent::FileTransferProgress {
+            transfer_id: send_id.clone(),
+            direction: "send".to_owned(),
+            filename: filename.to_owned(),
+            transferred_bytes: transferred,
+            total_bytes: total,
+            bytes_per_sec: rate,
+        });
+    };
+    let mut attempt = send_files_with_progress(
+        &SendOptions {
+            identity: did,
+            name: req.device_name.clone(),
+            peer: peer_addr,
+            files: files.clone(),
+            timeout,
+            identity_bundle: bundle.clone(),
+        },
+        &mut emit_progress,
+    );
 
     if let Err(err) = &attempt {
         let msg = err.to_string();
@@ -620,14 +1062,17 @@ fn send_files_value(request_json: &str) -> Result<Value, String> {
         {
             peer_label = fresh_label;
             peer_addr = fresh_addr;
-            attempt = send_files(&SendOptions {
-                identity: did,
-                name: req.device_name,
-                peer: peer_addr,
-                files,
-                timeout,
-                identity_bundle: bundle,
-            });
+            attempt = send_files_with_progress(
+                &SendOptions {
+                    identity: did,
+                    name: req.device_name,
+                    peer: peer_addr,
+                    files,
+                    timeout,
+                    identity_bundle: bundle,
+                },
+                &mut emit_progress,
+            );
         }
     }
 
@@ -690,12 +1135,15 @@ fn push_event(
                     guard.clipboard_peer_addr = None;
                 }
             }
-            NativeEvent::ClipboardReceived { .. }
+            NativeEvent::FileTransferProgress { .. }
+            | NativeEvent::FileTransferApprovalRequested { .. }
+            | NativeEvent::ClipboardReceived { .. }
             | NativeEvent::ClipboardWriteFailed { .. }
             | NativeEvent::ClipboardSent { .. }
             | NativeEvent::TrustAuthRequest { .. }
             | NativeEvent::PhoneNotificationReceived { .. }
             | NativeEvent::NotificationSyncStateChanged { .. }
+            | NativeEvent::DiagnosticLog { .. }
             | NativeEvent::EventsDropped { .. } => {}
         }
     }
@@ -756,6 +1204,9 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     } else {
         serde_json::from_str(config_json).map_err(|e| format!("invalid service config: {e}"))?
     };
+    if let Some(device_type) = cfg.device_type {
+        let _ = mc_proto::platform::set_lyra_device_type(device_type);
+    }
 
     let (identity, identity_bundle) = resolve_local_identity(cfg.use_account)?;
     let default_cfg = Config::load(&Config::default_path()).map_err(|e| e.to_string())?;
@@ -815,6 +1266,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
                 clipboard: cfg.clipboard_enabled,
                 external_clipboard: cfg.external_clipboard,
                 notification_sync: cfg.notification_sync && bundle_clone.is_some(),
+                discoverable_by_everyone: cfg.discoverable_by_everyone,
                 identity_bundle: bundle_clone,
             };
             let cb = |ev: NativeEvent| push_event(&events_worker, &state_worker, &seq_worker, ev);
@@ -839,6 +1291,7 @@ fn start_service_inner(config_json: &str) -> Result<Box<McServiceHandle>, String
     wait_for_service_ready(&state, &stop, &mut worker_slot)?;
 
     let wake_socket = UdpSocket::bind("127.0.0.1:0").ok();
+    register_active_service_sink(&events, &state, &event_seq);
     Ok(Box::new(McServiceHandle {
         stop,
         worker: worker_slot,
@@ -1100,6 +1553,8 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         touch_id_available: req.touch_id_available,
         inbox_dir: None,
         on_file_received: None,
+        file_router: None,
+        sync_clipboard: req.sync_clipboard,
     })
 }
 
@@ -1341,6 +1796,54 @@ mod capi {
         }))
     }
 
+    /// Runs the shared file-receive notification coalescing batcher (`push` or `poll`).
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_file_notification_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::file_notification_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Evaluates shared notification preferences and updates notification history.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_notification_center_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::notification_center_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Queries or updates the active `lyraDeviceType` identifier (`options`, `set`, or `enroll`).
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_device_identity_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::device_identity_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
+    /// Evaluates GitHub release responses and semantic version comparisons via `mc-core::update`.
+    ///
+    /// # Safety
+    /// The request must be a readable, NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_update_request(request: *const c_char) -> *mut c_char {
+        into_c_char(run_json(|| {
+            // SAFETY: the caller supplies a valid C string for this call.
+            super::update_request_value(unsafe { read_c_str(request, "request") }?)
+        }))
+    }
+
     /// Decodes FC66 service bytes into a discovery hint. Invalid adverts return null.
     ///
     /// # Safety
@@ -1546,6 +2049,77 @@ mod capi {
         unsafe { handle.as_ref() }.is_some_and(|handle| {
             super::send_command(handle, super::ServiceCommand::ReloadNotificationConfig).is_ok()
         })
+    }
+
+    /// Enables or disables interactive computer-side approval for incoming file offers.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_set_transfer_approval(
+        handle: *const McServiceHandle,
+        require_approval: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::SetTransferApproval { require_approval },
+            )
+            .is_ok()
+        })
+    }
+
+    /// Accepts or rejects a pending `file_transfer_approval_requested` offer.
+    ///
+    /// # Safety
+    /// The handle must be null or a live service handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_respond_file_offer(
+        handle: *const McServiceHandle,
+        offer_id: u64,
+        accept: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            super::send_command(
+                handle,
+                super::ServiceCommand::RespondFileOffer { offer_id, accept },
+            )
+            .is_ok()
+        })
+    }
+
+    /// Adds a verified same-account peer IP (or `ip:port`) to the running
+    /// receiver's unicast mDNS allowlist when `discoverable_by_everyone` is off.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live service handle, and `peer_ip` must be a
+    /// valid NUL-terminated UTF-8 C string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_service_allow_peer_ip(
+        handle: *const McServiceHandle,
+        peer_ip: *const c_char,
+    ) -> bool {
+        // SAFETY: the caller retains the handle during this call.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: caller passes a valid NUL-terminated C string.
+        let Ok(raw) = (unsafe { read_c_str(peer_ip, "peer_ip") }) else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        let ip = trimmed.parse::<std::net::IpAddr>().ok().or_else(|| {
+            trimmed
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+        });
+        let Some(ip) = ip else {
+            return false;
+        };
+        super::send_command(handle, super::ServiceCommand::AllowPeerIp(ip)).is_ok()
     }
 
     /// Stops any active outbound clipboard worker thread.
@@ -2597,6 +3171,32 @@ mod capi {
         let mut boxed = unsafe { Box::from_raw(handle) };
         boxed.controller.stop();
     }
+
+    /// Returns the shared jitter buffer frame limit for the given sample rate.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_mirror_audio_max_queued_frames(sample_rate: u32) -> u32 {
+        mc_mirror::audio::max_queued_audio_frames(sample_rate)
+    }
+
+    /// Returns the shared maximum number of pending host audio submissions.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mc_mirror_audio_max_submissions() -> u32 {
+        u32::try_from(mc_mirror::audio::MAX_AUDIO_SUBMISSIONS).unwrap_or(u32::MAX)
+    }
+
+    /// Smoothly soft-limits normalized float PCM samples into `(-1.0, 1.0)` in place.
+    ///
+    /// # Safety
+    /// When `samples` is non-null, it must point to `count` initialized `f32` values.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_audio_soft_limit_f32(samples: *mut f32, count: usize) {
+        if samples.is_null() || count == 0 || count > isize::MAX as usize / size_of::<f32>() {
+            return;
+        }
+        // SAFETY: caller guarantees `samples` points to `count` valid mutable floats.
+        let slice = unsafe { std::slice::from_raw_parts_mut(samples, count) };
+        mc_mirror::audio::soft_limit_f32_in_place(slice);
+    }
 }
 
 pub use capi::*;
@@ -2683,6 +3283,149 @@ mod tests {
         );
     }
 
+    #[test]
+    fn file_notification_request_coalesces_burst_and_resolves_targets() {
+        let pushed_first = file_notification_request_value(
+            &json!({
+                "operation": "push",
+                "state": {},
+                "item": {
+                    "path": "/Users/test/Downloads/a.jpg",
+                    "filename": "a.jpg",
+                    "bytes": 1024
+                },
+                "now": 100.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(pushed_first["notification"].is_null());
+        assert!(pushed_first["nextFlushDelaySecs"].as_f64().unwrap() > 1.0);
+
+        let pushed_second = file_notification_request_value(
+            &json!({
+                "operation": "push",
+                "state": pushed_first["state"],
+                "item": {
+                    "path": "/Users/test/Downloads/b.jpg",
+                    "filename": "b.jpg",
+                    "bytes": 2048
+                },
+                "now": 100.4
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let early_poll = file_notification_request_value(
+            &json!({
+                "operation": "poll",
+                "state": pushed_second["state"],
+                "now": 101.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(early_poll["notification"].is_null());
+
+        let flushed = file_notification_request_value(
+            &json!({
+                "operation": "poll",
+                "state": early_poll["state"],
+                "now": 101.7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let notif = &flushed["notification"];
+        assert_eq!(notif["notificationId"], "mcl-rx-1");
+        assert_eq!(notif["title"], "已接收 2 个文件");
+        assert_eq!(notif["body"], "a.jpg、b.jpg（共 3.0 KB）");
+        assert_eq!(notif["primaryPath"], "/Users/test/Downloads/a.jpg");
+        assert_eq!(notif["fallbackDir"], "/Users/test/Downloads");
+        assert_eq!(
+            notif["paths"],
+            json!(["/Users/test/Downloads/a.jpg", "/Users/test/Downloads/b.jpg"])
+        );
+        assert_eq!(notif["isUpdate"], false);
+        assert!(flushed["nextFlushDelaySecs"].is_null());
+    }
+
+    #[test]
+    fn notification_center_request_evaluates_prefs_and_updates_history() {
+        let eval = notification_center_request_value(
+            &json!({
+                "operation": "evaluate",
+                "prefs": {
+                    "style": "custom",
+                    "sound_enabled": true,
+                    "sound": { "kind": "system", "value": "mail" },
+                    "duration_secs": 99,
+                    "require_transfer_approval": true,
+                    "sound_file": false
+                },
+                "category": "file_approval"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(eval["category_enabled"], true);
+        assert_eq!(eval["should_show_popup"], true);
+        assert_eq!(eval["should_play_sound"], false);
+        assert_eq!(eval["effective_duration_secs"], 30);
+        assert_eq!(eval["macos_sound_name"], "Ping");
+
+        let recorded = notification_center_request_value(
+            &json!({
+                "operation": "history_record",
+                "history": { "items": [] },
+                "item": {
+                    "id": "offer-9",
+                    "category": "file_approval",
+                    "title": "Xiaomi 16 请求发送文件",
+                    "subtitle": "等待电脑端批准",
+                    "body": "demo.pdf",
+                    "time_label": "18:30",
+                    "success": false,
+                    "unread": true,
+                    "action": { "kind": "approve_transfer", "offer_id": 9 },
+                    "approval": "pending"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(recorded["unread_count"], 1);
+
+        let resolved = notification_center_request_value(
+            &json!({
+                "operation": "history_resolve_approval",
+                "history": recorded["history"],
+                "offer_id": 9,
+                "accepted": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolved["history"]["items"][0]["approval"], "accepted");
+    }
+
+    #[test]
+    fn device_identity_request_lists_all_options() {
+        let catalog =
+            device_identity_request_value(&json!({ "operation": "options" }).to_string()).unwrap();
+        assert_eq!(
+            catalog["defaultDeviceType"].as_u64(),
+            Some(u64::from(mc_proto::platform::default_lyra_device_type()))
+        );
+        let options = catalog["options"].as_array().unwrap();
+        let types: Vec<u64> = options
+            .iter()
+            .filter_map(|opt| opt["deviceType"].as_u64())
+            .collect();
+        assert_eq!(types, vec![21, 14, 13, 15, 16, 17]);
+    }
+
     fn queued_clipboard_event(sequence: u64) -> NativeEvent {
         NativeEvent::ClipboardSent {
             sequence,
@@ -2749,7 +3492,7 @@ mod tests {
                 .to_string()
             )
             .unwrap(),
-            json!({"peers": [], "failures": []})
+            json!({"peers": [], "failures": [], "evicted_targets": []})
         );
     }
 
@@ -2948,6 +3691,13 @@ mod tests {
         assert_eq!(opts.peer.to_string(), "127.0.0.1:38911");
         assert_eq!(opts.width, 1200);
         assert_eq!(opts.height, 2600);
+        assert!(!opts.sync_clipboard);
+
+        let clipboard_opts = parse_mirror_options(
+            r#"{"target":"127.0.0.1:38912","device_name":"TestMac","sync_clipboard":true}"#,
+        )
+        .expect("parse mirror options with clipboard");
+        assert!(clipboard_opts.sync_clipboard);
 
         assert_eq!(
             unsafe { mc_mirror_send_mouse(std::ptr::null_mut(), 0, 10, 20, 0) },

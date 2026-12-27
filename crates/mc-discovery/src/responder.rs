@@ -19,6 +19,7 @@
 //! is what a plain mDNS peer does; whether the phone accepts it is still to be
 //! measured once the `appdata` payload is understood.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::str::FromStr;
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mc_proto::did::DidShort;
-use mc_proto::discovery::{ADVERTISED_PORT, SERVICE_TYPE, TxtRecord};
+use mc_proto::discovery::{ADVERTISED_PORT, Advert, SERVICE_TYPE, TxtRecord};
 
 use crate::socket::{MDNS_PORT, MdnsSocket};
 use crate::wire;
@@ -38,6 +39,24 @@ const READ_BUFFER: usize = 9000;
 /// How often the responder repeats its unsolicited announcement.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Controls which LAN peers can discover this responder over mDNS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    /// Multicast announcements and answer all LAN queries.
+    #[default]
+    Everyone,
+    /// Suppress multicast announcements, passively learn same-account peer IPs
+    /// whose mDNS `AppData` carries `account_hash` (plus explicitly allowed IPs),
+    /// and answer queries **unicast only** for those IPs.
+    SameAccountOnly {
+        /// Expected two-byte account hash (`None` when not signed in).
+        account_hash: Option<[u8; 2]>,
+    },
+}
+
+/// Maximum number of consecutive non-query packets drained in one [`Responder::poll`] call.
+const MAX_PASSIVE_DRAIN: usize = 8;
+
 /// A published lyra service.
 #[derive(Debug)]
 pub struct Responder {
@@ -47,6 +66,8 @@ pub struct Responder {
     host: Name,
     addresses: Vec<std::net::Ipv4Addr>,
     txt: TxtRecord,
+    visibility: Visibility,
+    allowed_ips: HashSet<IpAddr>,
     refresh_addresses: bool,
     last_announce: Option<Instant>,
     buffer: Vec<u8>,
@@ -84,10 +105,41 @@ impl Responder {
             host,
             addresses,
             txt,
+            visibility: Visibility::Everyone,
+            allowed_ips: HashSet::new(),
             refresh_addresses: false,
             last_announce: None,
             buffer: vec![0; READ_BUFFER],
         })
+    }
+
+    /// Configures whether mDNS announcements and replies go to everyone on the
+    /// LAN or strictly unicast to verified same-account peer IPs.
+    pub fn set_visibility(&mut self, visibility: Visibility) {
+        self.visibility = visibility;
+    }
+
+    /// Adds a verified same-account peer IP to the unicast allowlist.
+    ///
+    /// In [`Visibility::SameAccountOnly`] mode, newly added IPs also receive an
+    /// immediate directed unicast mDNS announcement so the phone discovers this
+    /// computer without waiting for the next query.
+    pub fn allow_peer_ip(&mut self, ip: IpAddr) {
+        if self.allowed_ips.insert(ip)
+            && matches!(self.visibility, Visibility::SameAccountOnly { .. })
+        {
+            let _ = self.unicast_records_to(ip, wire::RECORD_TTL);
+        }
+    }
+
+    /// Returns whether `ip` is permitted to receive a query reply under the
+    /// current [`Visibility`] policy.
+    #[must_use]
+    pub fn allows_query_from(&self, ip: IpAddr) -> bool {
+        match self.visibility {
+            Visibility::Everyone => true,
+            Visibility::SameAccountOnly { .. } => self.allowed_ips.contains(&ip),
+        }
     }
 
     /// The device id this responder publishes.
@@ -128,12 +180,18 @@ impl Responder {
             }
         }
         self.last_announce = Some(Instant::now());
-        self.multicast_records(wire::RECORD_TTL)
+        match self.visibility {
+            Visibility::Everyone => self.multicast_records(wire::RECORD_TTL),
+            Visibility::SameAccountOnly { .. } => self.unicast_records_to_allowed(wire::RECORD_TTL),
+        }
     }
 
     /// Sends TTL-zero records and retires the advertised listener.
     pub fn withdraw(self) -> io::Result<()> {
-        let result = self.multicast_records(0);
+        let result = match self.visibility {
+            Visibility::Everyone => self.multicast_records(0),
+            Visibility::SameAccountOnly { .. } => self.unicast_records_to_allowed(0),
+        };
         // macOS can block close(2) for a second after multicast. Only the
         // socket outlives shutdown, never the responder loop or its callbacks.
         #[cfg(target_os = "macos")]
@@ -143,7 +201,7 @@ impl Responder {
         result
     }
 
-    fn multicast_records(&self, ttl: u32) -> io::Result<()> {
+    fn build_announcement_bytes(&self, ttl: u32) -> io::Result<Vec<u8>> {
         let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
         message.metadata.authoritative = true;
         let records = self.records();
@@ -151,7 +209,30 @@ impl Responder {
             record.ttl = ttl;
             message.add_answer(record);
         }
-        self.socket.send_multicast(&encode(&message)?)?;
+        encode(&message)
+    }
+
+    fn multicast_records(&self, ttl: u32) -> io::Result<()> {
+        self.socket
+            .send_multicast(&self.build_announcement_bytes(ttl)?)?;
+        Ok(())
+    }
+
+    fn unicast_records_to(&self, ip: IpAddr, ttl: u32) -> io::Result<()> {
+        let bytes = self.build_announcement_bytes(ttl)?;
+        self.socket
+            .send_to(&bytes, SocketAddr::new(ip, MDNS_PORT))?;
+        Ok(())
+    }
+
+    fn unicast_records_to_allowed(&self, ttl: u32) -> io::Result<()> {
+        if self.allowed_ips.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.build_announcement_bytes(ttl)?;
+        for &ip in &self.allowed_ips {
+            let _ = self.socket.send_to(&bytes, SocketAddr::new(ip, MDNS_PORT));
+        }
         Ok(())
     }
 
@@ -259,51 +340,109 @@ impl Responder {
         Ok(reply)
     }
 
-    /// Reads one datagram and answers it if it is a question we can serve.
+    /// Reads one datagram (draining passive same-account responses first) and
+    /// answers it if it is a question we can serve under the current [`Visibility`].
     ///
     /// Returns how many records were sent in reply.
     pub fn poll(&mut self) -> io::Result<usize> {
-        let Some((length, from)) = self.socket.recv(&mut self.buffer)? else {
-            return Ok(0);
-        };
-        let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
-            return Ok(0);
-        };
-        if message.metadata.message_type != MessageType::Query {
-            return Ok(0);
-        }
+        for _ in 0..MAX_PASSIVE_DRAIN {
+            let Some((length, from)) = self.socket.recv(&mut self.buffer)? else {
+                return Ok(0);
+            };
+            let Ok(message) = Message::from_vec(&self.buffer[..length]) else {
+                continue;
+            };
+            if message.metadata.message_type == MessageType::Response {
+                if let Visibility::SameAccountOnly {
+                    account_hash: Some(expected_hash),
+                } = self.visibility
+                {
+                    let learned =
+                        matching_same_account_ips(&message, from.ip(), self.did, expected_hash);
+                    for ip in learned {
+                        self.allow_peer_ip(ip);
+                    }
+                }
+                continue;
+            }
+            if message.metadata.message_type != MessageType::Query {
+                continue;
+            }
+            if !self.allows_query_from(from.ip()) {
+                return Ok(0);
+            }
 
-        // Xiaomi's ephemeral-port QU browser expects a zero-ID mDNS response
-        // with a PTR answer and the target records in the additional section.
-        if from.port() != MDNS_PORT && is_lyra_browse(&message) {
-            let response = self.lyra_browse_reply(from)?;
-            let sent = response.answers.len() + response.additionals.len();
-            self.socket.send_to(&encode(&response)?, from)?;
+            // Xiaomi's ephemeral-port QU browser expects a zero-ID mDNS response
+            // with a PTR answer and the target records in the additional section.
+            if from.port() != MDNS_PORT && is_lyra_browse(&message) {
+                let response = self.lyra_browse_reply(from)?;
+                let sent = response.answers.len() + response.additionals.len();
+                self.socket.send_to(&encode(&response)?, from)?;
+                return Ok(sent);
+            }
+
+            let mut reply = self.reply_for(&message);
+            if reply.answers.is_empty() {
+                return Ok(0);
+            }
+            let sent = reply.answers.len();
+            let legacy = from.port() != MDNS_PORT;
+            if legacy {
+                format_legacy_reply(&message, &mut reply);
+            }
+            let bytes = encode(&reply)?;
+            let unicast_only = matches!(self.visibility, Visibility::SameAccountOnly { .. });
+            if unicast_only
+                || legacy
+                || message
+                    .queries
+                    .iter()
+                    .all(hickory_proto::op::Query::mdns_unicast_response)
+            {
+                self.socket.send_to(&bytes, from)?;
+            } else {
+                self.socket.send_multicast(&bytes)?;
+            }
             return Ok(sent);
         }
-
-        let mut reply = self.reply_for(&message);
-        if reply.answers.is_empty() {
-            return Ok(0);
-        }
-        let sent = reply.answers.len();
-        let legacy = from.port() != MDNS_PORT;
-        if legacy {
-            format_legacy_reply(&message, &mut reply);
-        }
-        let bytes = encode(&reply)?;
-        if legacy
-            || message
-                .queries
-                .iter()
-                .all(hickory_proto::op::Query::mdns_unicast_response)
-        {
-            self.socket.send_to(&bytes, from)?;
-        } else {
-            self.socket.send_multicast(&bytes)?;
-        }
-        Ok(sent)
+        Ok(0)
     }
+}
+
+/// Extracts peer IP addresses from an incoming mDNS `Response` whose `AppData`
+/// belongs to another device under the same Xiaomi account (`expected_hash`).
+fn matching_same_account_ips(
+    message: &Message,
+    from: IpAddr,
+    local_did: DidShort,
+    expected_hash: [u8; 2],
+) -> Vec<IpAddr> {
+    let mut matched = false;
+    let mut addresses = Vec::new();
+    for found in wire::read(message) {
+        match found {
+            wire::Found::Txt { txt, .. } => {
+                if let Some(b64) = txt.appdata_base64.as_deref()
+                    && let Ok(advert) = Advert::from_base64(b64)
+                    && advert.device_id() != local_did
+                    && advert.account_hash() == expected_hash
+                {
+                    matched = true;
+                }
+            }
+            wire::Found::Address { address, .. } => {
+                addresses.push(IpAddr::V4(address));
+            }
+            wire::Found::Service { .. } | wire::Found::Target { .. } => {}
+        }
+    }
+    if !matched {
+        return Vec::new();
+    }
+    if !addresses.contains(&from) {
+        addresses.push(from);
+    }
+    addresses
 }
 
 fn is_lyra_browse(message: &Message) -> bool {
@@ -478,5 +617,53 @@ mod tests {
                 .iter()
                 .all(|r| r.record_type() == RecordType::A)
         );
+    }
+
+    #[test]
+    fn same_account_only_learns_matching_phone_and_blocks_strangers() {
+        let Some(mut responder) = responder() else {
+            return;
+        };
+        let own_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50));
+        let stranger_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 99));
+
+        // Sample phone advert in `sample_txt()` has account hash `b1 a2`? Decode it directly.
+        let sample_advert =
+            Advert::from_base64("AkEBGis8TaGyAAjZP7dsAwEDGgoDAYwXAQEgIwAjApS4AglYaWFvbWkgOTk=")
+                .unwrap();
+        let expected_hash = sample_advert.account_hash();
+        let wrong_hash = [expected_hash[0] ^ 0xFF, expected_hash[1]];
+
+        responder.set_visibility(Visibility::SameAccountOnly {
+            account_hash: Some(expected_hash),
+        });
+        assert!(!responder.allows_query_from(own_ip));
+        assert!(!responder.allows_query_from(stranger_ip));
+
+        // Build a synthetic mDNS Response carrying `sample_txt()` + A record.
+        let mut response = Message::response(0, hickory_proto::op::OpCode::Query);
+        let inst = Name::from_str("1A2B3C4D._lyra-mdns._udp.local.").unwrap();
+        let host = Name::from_str("1A2B3C4D.local.").unwrap();
+        response.add_answer(wire::txt_record(inst, &sample_txt(), wire::RECORD_TTL));
+        response.add_additional(wire::a_record(
+            host,
+            std::net::Ipv4Addr::new(192, 168, 1, 50),
+            wire::RECORD_TTL,
+        ));
+
+        // Stranger account hash does not match.
+        assert_eq!(
+            matching_same_account_ips(&response, stranger_ip, responder.did, wrong_hash),
+            Vec::<IpAddr>::new()
+        );
+
+        // Matching account hash extracts the phone IP and allows unicast queries.
+        let learned = matching_same_account_ips(&response, own_ip, responder.did, expected_hash);
+        assert_eq!(learned, vec![own_ip]);
+        for ip in learned {
+            responder.allowed_ips.insert(ip);
+        }
+        assert!(responder.allows_query_from(own_ip));
+        assert!(!responder.allows_query_from(stranger_ip));
     }
 }

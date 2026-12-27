@@ -592,6 +592,8 @@ impl StreamSend {
 /// `TlvStreamRcvBegin` (selector 4): receiver tells sender to start transmitting `stream_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamRcvBegin {
+    /// Receiver-side control sequence number shared by all `MiExpress` replies.
+    pub serial: i32,
     /// Stream identifier from `TlvStreamSnd`.
     pub stream_id: i32,
     /// Receive mode (`2` = parallel / file output as observed in logs).
@@ -603,7 +605,10 @@ impl StreamRcvBegin {
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
         let mut group = GroupBuilder::new();
-        group.i32(0, 0).i32(1, self.stream_id).i32(2, self.mode);
+        group
+            .i32(0, self.serial)
+            .i32(1, self.stream_id)
+            .i32(2, self.mode);
         group.finish_one_of(SELECTOR_STREAM_RCV_BEGIN)
     }
 
@@ -612,17 +617,20 @@ impl StreamRcvBegin {
         if frame.selector != SELECTOR_STREAM_RCV_BEGIN {
             return Err(FrameError::InvalidFields);
         }
+        let mut serial = 0;
         let mut stream_id = None;
         let mut mode = None;
         for field in frame.body.ok_or(FrameError::InvalidFields)?.fields() {
             let field = field?;
             match field.tag {
+                0 => serial = field.as_i32().ok_or(FrameError::InvalidFields)?,
                 1 => stream_id = Some(field.as_i32().ok_or(FrameError::InvalidFields)?),
                 2 => mode = Some(field.as_i32().ok_or(FrameError::InvalidFields)?),
                 _ => {}
             }
         }
         Ok(Self {
+            serial,
             stream_id: stream_id.ok_or(FrameError::InvalidFields)?,
             mode: mode.ok_or(FrameError::InvalidFields)?,
         })
@@ -632,6 +640,8 @@ impl StreamRcvBegin {
 /// `TlvStreamRcvEnd` (selector 5): receiver confirms completion of `stream_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamRcvEnd {
+    /// Receiver-side control sequence number shared by all `MiExpress` replies.
+    pub serial: i32,
     /// Stream identifier.
     pub stream_id: i32,
     /// Result code (`1` = success as observed in logs).
@@ -643,7 +653,10 @@ impl StreamRcvEnd {
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
         let mut group = GroupBuilder::new();
-        group.i32(0, 0).i32(1, self.stream_id).i32(2, self.result);
+        group
+            .i32(0, self.serial)
+            .i32(1, self.stream_id)
+            .i32(2, self.result);
         group.finish_one_of(SELECTOR_STREAM_RCV_END)
     }
 
@@ -652,17 +665,20 @@ impl StreamRcvEnd {
         if frame.selector != SELECTOR_STREAM_RCV_END {
             return Err(FrameError::InvalidFields);
         }
+        let mut serial = 0;
         let mut stream_id = None;
         let mut result = None;
         for field in frame.body.ok_or(FrameError::InvalidFields)?.fields() {
             let field = field?;
             match field.tag {
+                0 => serial = field.as_i32().ok_or(FrameError::InvalidFields)?,
                 1 => stream_id = Some(field.as_i32().ok_or(FrameError::InvalidFields)?),
                 2 => result = Some(field.as_i32().ok_or(FrameError::InvalidFields)?),
                 _ => {}
             }
         }
         Ok(Self {
+            serial,
             stream_id: stream_id.ok_or(FrameError::InvalidFields)?,
             result: result.ok_or(FrameError::InvalidFields)?,
         })
@@ -751,6 +767,7 @@ mod tests {
 
         // Observed: tag=4 sz=54, tag=5 sz=54
         let begin = StreamRcvBegin {
+            serial: 0,
             stream_id: 27,
             mode: 2,
         };
@@ -760,6 +777,7 @@ mod tests {
             begin
         );
         let end = StreamRcvEnd {
+            serial: 0,
             stream_id: 27,
             result: 1,
         };

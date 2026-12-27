@@ -275,4 +275,48 @@ mod tests {
         assert!(peer.is_reachable());
         assert_eq!(peer.link_port(), Some(47759));
     }
+
+    #[test]
+    fn an_issue_shaped_appdata_never_yields_the_shifted_port() {
+        // The Xiaomi 13 layout from issue #2: a 5-byte leading record, the live
+        // port at 0x13 and a UTF-8 name followed by trailing records. Byte-for
+        // -byte output from the browser must be 37977, not the old reader's 384.
+        let Ok(mut browser) = Browser::new() else {
+            return;
+        };
+        let did = DidShort::parse("11223344").expect("valid did");
+        let instance = Name::from_str("11223344._lyra-mdns._udp.local.").expect("instance");
+        let host = Name::from_str("11223344.local.").expect("host");
+        let mut raw = vec![0x02, 0x41, 0x01, 0x11, 0x22, 0x33, 0x44, 0xa1, 0xb2];
+        raw.extend_from_slice(&[0x00, 0x05, 0x19, 0x2f, 0x17, 0x0b, 0x03]);
+        raw.extend_from_slice(&[0x0a, 0x03, 0x01, 0x94, 0x59]);
+        raw.extend_from_slice(&[0x01, 0x01, 0x80]);
+        raw.extend_from_slice(&[0x02, 0x12]);
+        raw.extend_from_slice(b"Xiaomi 13 Test Box");
+        raw.extend_from_slice(&[0x25, 0x01, 0x04, 0x25, 0x01, 0x01]);
+        assert_eq!(raw.len(), 50);
+        let advert = mc_proto::discovery::Advert::from_bytes(raw).expect("decodes");
+        let txt = mc_proto::discovery::TxtRecord {
+            advert: Some(advert),
+            ..Default::default()
+        };
+        let mut full = Message::response(0, hickory_proto::op::OpCode::Query);
+        full.add_answer(wire::ptr_record(instance.clone(), wire::RECORD_TTL));
+        full.add_additional(wire::srv_record(
+            instance.clone(),
+            host.clone(),
+            5353,
+            wire::RECORD_TTL,
+        ));
+        full.add_additional(wire::txt_record(instance, &txt, wire::RECORD_TTL));
+        full.add_additional(wire::a_record(
+            host,
+            std::net::Ipv4Addr::new(192, 168, 1, 13),
+            wire::RECORD_TTL,
+        ));
+        browser.process_datagram(&encode(&full).expect("encode full"));
+        let peer = browser.peers().get(&did).expect("peer stored");
+        assert_eq!(peer.link_port(), Some(37_977));
+        assert_eq!(peer.model_name(), Some("Xiaomi 13 Test Box"));
+    }
 }

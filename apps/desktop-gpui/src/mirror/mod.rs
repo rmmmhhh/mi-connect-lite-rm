@@ -5,11 +5,12 @@
 pub mod audio;
 pub mod decoder;
 pub(crate) mod diag;
+pub mod launch_prompt;
 pub(crate) mod overlay;
 pub mod picker;
 pub mod view;
 
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -62,6 +63,8 @@ pub struct AppHostStatus {
     pub streaming: bool,
     /// Phone keyguard is still showing.
     pub locked: bool,
+    /// Whether this PC already has a bound cross-device unlock key on the phone.
+    pub bound: bool,
     /// Windows Hello / phone unlock is in progress.
     pub authenticating: bool,
     /// Latest human-readable lock/trust message from the phone.
@@ -94,11 +97,13 @@ fn fold_app_host_events(
             MirrorStateEvent::Streaming { .. } => status.streaming = true,
             MirrorStateEvent::TrustStatus {
                 locked,
+                bound,
                 authenticating,
                 message,
                 ..
             } => {
                 status.locked = locked;
+                status.bound = bound;
                 status.authenticating = authenticating;
                 status.message = message;
             }
@@ -123,7 +128,7 @@ pub(crate) fn spawn_trust_auth_response(
     request_id: u64,
     operation: &str,
     payload_hex: &str,
-    windows_hello_enabled: bool,
+    windows_hello_enabled: Arc<AtomicBool>,
     send: Arc<dyn Fn(MirrorInputCommand) + Send + Sync>,
 ) {
     let operation = operation.to_owned();
@@ -136,7 +141,7 @@ pub(crate) fn spawn_trust_auth_response(
                 &path,
                 &operation,
                 &payload_hex,
-                windows_hello_enabled,
+                windows_hello_enabled.load(Ordering::Relaxed),
             );
             send(MirrorInputCommand::SubmitTrustResponse {
                 request_id,
@@ -529,7 +534,10 @@ impl MirrorSession {
     /// keyguard. This loop handles those requests and publishes when the
     /// primary display is streaming and unlocked.
     #[must_use]
-    pub fn start_app_host(&self, windows_hello_enabled: bool) -> Arc<Mutex<AppHostStatus>> {
+    pub fn start_app_host(
+        &self,
+        windows_hello_enabled: Arc<AtomicBool>,
+    ) -> Arc<Mutex<AppHostStatus>> {
         let link = self.link.clone();
         let status = Arc::new(Mutex::new(AppHostStatus::default()));
         let thread_status = Arc::clone(&status);
@@ -553,7 +561,7 @@ impl MirrorSession {
                             request_id,
                             &operation,
                             &payload_hex,
-                            windows_hello_enabled,
+                            Arc::clone(&windows_hello_enabled),
                             Arc::clone(&link.send),
                         );
                     }

@@ -4,7 +4,7 @@ public enum MirrorAction: UInt8, Codable, CaseIterable, Sendable {
     case application
     case handoff
 
-    var title: String {
+    public var title: String {
         switch self {
         case .desktop: "妙享桌面"
         case .application: "独立窗口"

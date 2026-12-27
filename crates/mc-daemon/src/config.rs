@@ -103,6 +103,10 @@ pub struct Receiving {
 pub struct Discovery {
     /// Browse interval in milliseconds.
     pub interval_ms: u64,
+    /// Whether any Xiaomi device on the LAN can discover this computer via
+    /// multicast mDNS. Off by default so only same-account devices receive
+    /// unicast mDNS replies and can connect.
+    pub discoverable_by_everyone: bool,
 }
 
 /// How the transitional vendor-SDK backend behaves.
@@ -140,6 +144,7 @@ impl Default for Discovery {
     fn default() -> Self {
         Self {
             interval_ms: DEFAULT_INTERVAL_MS,
+            discoverable_by_everyone: false,
         }
     }
 }
@@ -300,7 +305,10 @@ mod tests {
             receiving: Receiving {
                 directory: "/tmp/downloads".to_owned(),
             },
-            discovery: Discovery { interval_ms: 500 },
+            discovery: Discovery {
+                interval_ms: 500,
+                discoverable_by_everyone: false,
+            },
             hyperconnect: Hyperconnect {
                 enabled: false,
                 auto_accept: true,
@@ -361,7 +369,10 @@ mod tests {
     #[test]
     fn an_absurd_interval_is_rejected() {
         let config = Config {
-            discovery: Discovery { interval_ms: 10 },
+            discovery: Discovery {
+                interval_ms: 10,
+                discoverable_by_everyone: false,
+            },
             ..Config::default()
         };
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));

@@ -58,6 +58,23 @@ fn open_request(session: u64, package: &str, viewport: AppViewport) -> (u8, Vec<
     )
 }
 
+fn close_request(session: u64, screen_id: u32) -> Vec<u8> {
+    // Subscreens with an assigned `screen_id` are virtual displays created for
+    // an app window; send `DestroyScreen` (5) so HyperOS tears down the display
+    // and its DPI/density state instead of merely hiding it with `CloseScreen`.
+    ProtoScreenAction {
+        session_id: session,
+        screen_id,
+        action: if screen_id != 0 {
+            ScreenActionKind::DestroyScreen as u32
+        } else {
+            ScreenActionKind::CloseScreen as u32
+        },
+        ..Default::default()
+    }
+    .encode()
+}
+
 impl Subscreen {
     pub(super) fn owns_screen(&self, screen_id: u32) -> bool {
         screen_id != 0 && self.screen == Some(screen_id)
@@ -76,14 +93,8 @@ impl Subscreen {
         if let Some(child) = slot {
             if child.stop.load(Ordering::Relaxed) {
                 if let Some(id) = child.screen {
-                    super::set_keyboard_connected(channel, id, false);
-                    let close = ProtoScreenAction {
-                        session_id: child.session,
-                        screen_id: id,
-                        action: ScreenActionKind::CloseScreen as u32,
-                        ..Default::default()
-                    };
-                    send_control(channel, MSG_SCREEN_ACTION, &close.encode())?;
+                    let close = close_request(child.session, id);
+                    send_control(channel, MSG_SCREEN_ACTION, &close)?;
                 }
                 *slot = None;
             } else if let Some(id) = child.screen {
@@ -235,11 +246,6 @@ impl Subscreen {
             self.package.clone_from(&cfg.app_id);
         }
         if cfg.screen_id != 0 {
-            if self.screen != Some(cfg.screen_id)
-                && cfg.configuration != ScreenConfiguration::OnHide as u32
-            {
-                super::set_keyboard_connected(channel, cfg.screen_id, true);
-            }
             self.screen = Some(cfg.screen_id);
         }
         if cfg.configuration == ScreenConfiguration::OnHide as u32 {
@@ -420,7 +426,7 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
     let start = Instant::now();
     let deadline = start + Duration::from_secs(6);
     let bundle = options.identity_bundle.as_ref().ok_or("需要同账号认证")?;
-    let (mut primary, mut channel, _, tx) = super::negotiate_service_channel(
+    let (mut primary, mut channel, _, tx, _shared_mesh) = super::negotiate_service_channel(
         options.identity,
         &options.name,
         options.peer,
@@ -428,6 +434,7 @@ pub fn query_recent(options: &MirrorOptions) -> Result<Vec<PhoneApp>, Box<dyn st
         Some(bundle),
         deadline,
         None,
+        false,
     )?;
     let result = (|| {
         std::thread::sleep(Duration::from_millis(80));
@@ -566,5 +573,18 @@ mod tests {
         cfg.screen_id = 0;
         cfg.session_id = 42;
         assert!(!child.accepts(&cfg, 0));
+    }
+
+    #[test]
+    fn close_request_destroys_assigned_subscreen_only() {
+        let destroy = ProtoScreenAction::decode(&close_request(42, 9)).unwrap();
+        assert_eq!(destroy.session_id, 42);
+        assert_eq!(destroy.screen_id, 9);
+        assert_eq!(destroy.action, ScreenActionKind::DestroyScreen as u32);
+
+        let close = ProtoScreenAction::decode(&close_request(42, 0)).unwrap();
+        assert_eq!(close.session_id, 42);
+        assert_eq!(close.screen_id, 0);
+        assert_eq!(close.action, ScreenActionKind::CloseScreen as u32);
     }
 }

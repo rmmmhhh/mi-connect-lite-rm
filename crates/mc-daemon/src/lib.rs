@@ -4,6 +4,7 @@
 //! cross-device clipboard sync, and structured runtime events for both the `mcl`
 //! CLI binary and external FFI hosts such as the macOS menu bar app.
 
+use std::io;
 use std::time::Instant;
 
 use mc_proto::did::DidShort;
@@ -58,6 +59,9 @@ pub enum NativeEvent {
         peer_addr: String,
         /// Whether the peer shares the local Xiaomi account hash.
         same_account: bool,
+        /// Optional Lyra device type reported in the peer's `Hello` frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_type: Option<u8>,
     },
     /// An active peer primary link timed out or closed.
     PeerDisconnected {
@@ -73,6 +77,36 @@ pub enum NativeEvent {
     ClipboardFailed {
         /// Human-readable failure description for the clipboard caller.
         error: String,
+    },
+    /// Live progress and speed snapshot for an in-flight file transfer.
+    FileTransferProgress {
+        /// Stable transfer identifier (`rx-<stream_id>` or `tx-<task_id>`).
+        transfer_id: String,
+        /// Direction (`"receive"` or `"send"`).
+        direction: String,
+        /// Basename of the file currently transferring.
+        filename: String,
+        /// Bytes transferred so far.
+        transferred_bytes: u64,
+        /// Expected total bytes (`0` if unknown).
+        total_bytes: u64,
+        /// Current transfer rate in bytes per second.
+        bytes_per_sec: u64,
+    },
+    /// An incoming file transfer offer is waiting for explicit user approval.
+    FileTransferApprovalRequested {
+        /// Unique correlation ID to pass back to `ServiceCommand::RespondFileOffer`.
+        offer_id: u64,
+        /// Sender peer short device ID.
+        peer_did: String,
+        /// Sender display name reported in the offer (may be empty).
+        sender_name: String,
+        /// Number of files included in this offer.
+        file_count: usize,
+        /// Combined size of offered files in bytes.
+        total_bytes: u64,
+        /// Human-readable file summary (e.g. `"photo.jpg"` or `"photo.jpg 等 3 个文件"`).
+        summary: String,
     },
     /// A file sent by a peer completed verification and was published to disk.
     FileReceived {
@@ -176,6 +210,11 @@ pub enum NativeEvent {
         /// Optional detail / error message.
         message: String,
     },
+    /// Non-fatal diagnostic message surfaced for GUI logs (no clipboard payload text).
+    DiagnosticLog {
+        /// Human-readable diagnostic line.
+        message: String,
+    },
     /// The FFI host's bounded event queue discarded older events before delivery.
     ///
     /// Native daemon loops never emit this themselves; it is inserted by the in-process
@@ -236,6 +275,24 @@ impl HelloRole {
         };
         let now = now_millis();
         let name = crate::platform::effective_device_name(name);
+        // `TYPE_PC (4)` triggers Wi-Fi Direct P2P negotiation on HyperOS MiShare
+        // (`reason = 36018 MISHARE_P2P_CONFLICT`) when `wifi_proto` (field 10) is
+        // advertised without a real P2P link. Report LAN-only mediums (`128 | 256`)
+        // and omit `wifi_proto` for `TYPE_PC` so phone-to-PC transfers stay on LAN.
+        let device_extras = if device_type == u64::from(mc_proto::discovery::TYPE_PC) {
+            vec![
+                (9, Field::Varint(128 | 256)),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ]
+        } else {
+            vec![
+                (9, Field::Varint(262_274)),
+                (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
+                (12, Field::Bytes(vec![0x08, 0x01])),
+                (13, Field::Varint(256)),
+            ]
+        };
         Hello {
             message_id: now & u64::from(u32::MAX),
             role,
@@ -253,12 +310,7 @@ impl HelloRole {
                 // capture — which is how a Windows host showed up as a MacBook.
                 hardware: mc_proto::hello::platform_hardware().to_owned(),
                 sdk_version: mc_proto::hello::platform_sdk_version().to_owned(),
-                extras: vec![
-                    (9, Field::Varint(262_274)),
-                    (10, Field::Bytes(vec![0x0d, 0x01, 0x10, 0x00, 0x00])),
-                    (12, Field::Bytes(vec![0x08, 0x01])),
-                    (13, Field::Varint(256)),
-                ],
+                extras: device_extras,
             },
             advert: Vec::new(),
             extras: vec![
@@ -296,14 +348,26 @@ pub fn computer_txt(
 
 /// Builds a TXT record from a [`ComputerAdvert`], device ID, and advertised name.
 ///
-/// The advert is stamped with this build's platform device type
+/// The advert is stamped with the active `lyraDeviceType`
 /// ([`mc_proto::platform::lyra_device_type`]) so a captured template or cloned
-/// advert cannot make a Windows host advertise the macOS type again.
+/// advert cannot drift from the configured identity.
 #[must_use]
 pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> TxtRecord {
+    computer_record_with_device_type(computer, did, name, mc_proto::platform::lyra_device_type())
+}
+
+/// Builds a TXT record stamped with an explicit `device_type` (for example the
+/// enrolled `Cert3` device type in same-account mode).
+#[must_use]
+pub fn computer_record_with_device_type(
+    computer: &ComputerAdvert,
+    did: DidShort,
+    name: &str,
+    device_type: u8,
+) -> TxtRecord {
     let name = crate::platform::effective_device_name(name);
     let mut computer = computer.clone();
-    computer.device_type = mc_proto::platform::lyra_device_type();
+    computer.device_type = mc_proto::platform::normalize_lyra_device_type(device_type);
     let mut record = TxtRecord {
         appdata_base64: Some(computer.to_base64(did, &name)),
         medium_type: Some(MEDIUM_TYPE_OBSERVED),
@@ -319,6 +383,25 @@ pub fn computer_record(computer: &ComputerAdvert, did: DidShort, name: &str) -> 
 #[allow(clippy::cast_possible_truncation)]
 pub fn link_tick(started: Instant) -> u32 {
     started.elapsed().as_millis() as u32
+}
+
+/// Whether a UDP receive error is an expected transient socket event.
+///
+/// Windows reports an ICMP port-unreachable queued by an earlier `send_to` as
+/// `WSAECONNRESET` (`ConnectionReset`) on the next `recv_from` of an
+/// unconnected UDP socket. Native links are reliable at the protocol layer, so
+/// dropping one failed receive must not tear down the whole session.
+#[must_use]
+pub(crate) fn udp_recv_error_is_benign(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// Milliseconds since the Unix epoch.
@@ -368,6 +451,23 @@ mod tests {
     use mc_proto::hello::Hello;
 
     #[test]
+    fn transient_udp_errors_do_not_terminate_a_native_session() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(udp_recv_error_is_benign(&io::Error::from(kind)));
+        }
+        assert!(!udp_recv_error_is_benign(&io::Error::other(
+            "socket closed"
+        )));
+    }
+
+    #[test]
     fn hello_reports_platform_identity_and_caller_name() {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
         let hello = HelloRole::Initiator.build(did, "MiConnectLite-Windows", "A1B2");
@@ -380,13 +480,21 @@ mod tests {
         assert_eq!(parsed.device.name, "MiConnectLite-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14, "compatible computer type");
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_OTHER_PC),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
+            );
             assert_eq!(hello.device.hardware, "Windows");
             assert_eq!(hello.device.sdk_version, "windows");
             let raw = String::from_utf8_lossy(&hello.to_bytes()).into_owned();
             assert!(!raw.contains("MacBook"));
             assert!(!raw.contains("macOS"));
         } else if cfg!(target_os = "macos") {
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_COMPUTER)
+            );
             assert_eq!(hello.device.hardware, "Mac");
             assert_eq!(hello.device.sdk_version, "macos");
         }
@@ -409,8 +517,12 @@ mod tests {
         );
         assert_eq!(parsed.device_type, mc_proto::platform::lyra_device_type());
         if cfg!(windows) {
-            assert_eq!(hello.device.device_type, 14, "compatible computer type");
-            assert_eq!(parsed.device_type, 14);
+            assert_eq!(
+                hello.device.device_type,
+                u64::from(mc_proto::discovery::TYPE_OTHER_PC),
+                "Windows defaults to OtherPc (21) for LAN-only MiShare"
+            );
+            assert_eq!(parsed.device_type, mc_proto::discovery::TYPE_OTHER_PC);
             let expected = crate::platform::effective_device_name("");
             assert_ne!(expected, "");
             assert_eq!(hello.device.name, expected);
@@ -431,7 +543,7 @@ mod tests {
     #[test]
     fn hello_matches_the_enrolled_certificate_type() {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
-        for device_type in [14, 21] {
+        for device_type in [4, 13, 14, 15, 16, 17, 21] {
             let bundle = mc_identity::cloud_cert::IdentityCertBundle {
                 user_id: "2400000000".to_owned(),
                 uid_hash_hex: "A1B2".to_owned(),

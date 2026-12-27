@@ -120,8 +120,8 @@ impl Software {
             let h = (a.de265_get_image_height)(img, 0) as usize;
             if !(2..=8192).contains(&w)
                 || !(2..=8192).contains(&h)
-                || w % 2 != 0
-                || h % 2 != 0
+                || !w.is_multiple_of(2)
+                || !h.is_multiple_of(2)
                 || w * h > 33554432
                 || (a.de265_get_chroma_format)(img) != 1
             {

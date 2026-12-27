@@ -1,6 +1,6 @@
 [package]
 name = "mcl-desktop-gpui"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 publish = false
 
@@ -49,10 +49,12 @@ windows = { version = "0.101", features = [
     "Win32_System_Com",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_WinRT",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Data_Xml_Dom",
     "Devices_Bluetooth_Advertisement",
     "Foundation",
@@ -84,3 +86,13 @@ sha2 = "0.11"
 # code so a plain `cargo build` is usable for real mirroring too.
 [profile.dev]
 opt-level = 2
+
+# build.ps1 uses the NASM-free C fallback in debug. aws-lc-sys rejects
+# opt-level 2 in that mode. Keep the video pipeline optimised.
+[profile.dev.package.aws-lc-sys]
+opt-level = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

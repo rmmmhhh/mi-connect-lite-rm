@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AppMetadata {
-    public static let fallbackVersion = "0.2.1"
+    public static let fallbackVersion = "0.3.0"
     public static let githubRepoURL = URL(string: "https://github.com/CakeAL/mi-connect-lite")!
     public static let githubReleasesURL = URL(string: "https://github.com/CakeAL/mi-connect-lite/releases")!
     public static let latestReleaseAPIURL = URL(
@@ -38,27 +38,7 @@ public enum UpdateCheckState: Equatable, Sendable {
 }
 
 public func compareSemanticVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
-    func parseParts(_ version: String) -> [Int] {
-        var trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
-            trimmed.removeFirst()
-        }
-        return trimmed.split(separator: ".").map { segment in
-            let numericPrefix = segment.split(separator: "-", maxSplits: 1).first ?? segment
-            return Int(numericPrefix) ?? 0
-        }
-    }
-
-    let left = parseParts(lhs)
-    let right = parseParts(rhs)
-    let count = max(left.count, right.count)
-    for idx in 0..<count {
-        let l = idx < left.count ? left[idx] : 0
-        let r = idx < right.count ? right[idx] : 0
-        if l < r { return .orderedAscending }
-        if l > r { return .orderedDescending }
-    }
-    return .orderedSame
+    RustCore.compareVersions(lhs, rhs)
 }
 
 public enum UpdateChecker {
@@ -79,26 +59,26 @@ public enum UpdateChecker {
             guard let http = response as? HTTPURLResponse else {
                 return .failed("GitHub 响应格式异常")
             }
-            if http.statusCode == 404 {
-                return .upToDate(currentVersion: currentVersion, latestTag: nil)
-            }
-            if http.statusCode == 403 || http.statusCode == 429 {
-                return .failed("GitHub API 访问频率受限，请稍后再试或直接访问 GitHub")
-            }
-            guard http.statusCode == 200 else {
-                return .failed("检查更新失败（HTTP \(http.statusCode)）")
-            }
-            let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-            if compareSemanticVersions(release.tagName, currentVersion) == .orderedDescending {
-                let normalized = release.tagName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let releaseURL = URL(string: release.htmlUrl) ?? AppMetadata.githubReleasesURL
+            let body = String(decoding: data, as: UTF8.self)
+            let evaluated = try RustCore.evaluateReleaseResponse(
+                status: http.statusCode,
+                body: body,
+                currentVersion: currentVersion
+            )
+            switch evaluated.state {
+            case "update_available":
+                let version = evaluated.latestVersion ?? ""
+                let url = evaluated.releaseUrl.flatMap(URL.init(string:)) ?? AppMetadata.githubReleasesURL
                 return .updateAvailable(
-                    latestVersion: normalized,
-                    releaseURL: releaseURL,
-                    title: release.name
+                    latestVersion: version,
+                    releaseURL: url,
+                    title: evaluated.title
                 )
+            case "up_to_date":
+                return .upToDate(currentVersion: currentVersion, latestTag: evaluated.latestTag)
+            default:
+                return .failed(evaluated.message ?? "检查更新失败（HTTP \(http.statusCode)）")
             }
-            return .upToDate(currentVersion: currentVersion, latestTag: release.tagName)
         } catch {
             return .failed("无法连接 GitHub：\(error.localizedDescription)")
         }

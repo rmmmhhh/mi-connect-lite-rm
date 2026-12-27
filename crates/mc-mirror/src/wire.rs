@@ -777,9 +777,13 @@ impl ProtoKeyboard {
             encode_i32(&mut inner, 2, ev.meta_info);
             inner.varint(3, u64::from(ev.down));
             enc.bytes(3, inner.as_slice());
+        } else if !self.text.is_empty() {
+            // `inputType` is a protobuf oneof. Writing an empty field-4 text
+            // after a field-3 key event selects the empty text arm on the
+            // phone and can make HyperOS open the software IME.
+            enc.opt_text(4, Some(&self.text));
         }
-        enc.opt_text(4, Some(&self.text));
-        if self.is_android_key {
+        if self.key_event.is_some() && self.is_android_key {
             enc.varint(5, 1);
         }
         enc.into_vec()
@@ -1497,6 +1501,76 @@ impl ProtoClipData {
     }
 }
 
+/// `duo.screen.ProtoClipboard` (wire message type [`MSG_CLIPBOARD`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoClipboard {
+    /// Mirror session ID.
+    pub session_id: u64,
+    /// Target virtual display ID.
+    pub screen_id: u32,
+    /// Clipboard payload shared with the phone.
+    pub data: Option<ProtoClipData>,
+}
+
+impl ProtoClipboard {
+    /// Builds a plain-text clipboard update for one mirrored display.
+    #[must_use]
+    pub fn from_text(session_id: u64, screen_id: u32, text: &str) -> Self {
+        Self {
+            session_id,
+            screen_id,
+            data: Some(ProtoClipData {
+                files: Vec::new(),
+                items: vec![ProtoClipDataItem {
+                    format: ClipDataFormat::Text,
+                    content: text.as_bytes().to_vec(),
+                    url: String::new(),
+                    size: u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    text_type: "text/plain".to_owned(),
+                }],
+            }),
+        }
+    }
+
+    /// Returns the first valid UTF-8 text item in this clipboard update.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        self.data.as_ref()?.items.iter().find_map(|item| {
+            (item.format == ClipDataFormat::Text && !item.content.is_empty())
+                .then(|| std::str::from_utf8(&item.content).ok())
+                .flatten()
+        })
+    }
+
+    /// Serializes to protobuf bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        if self.session_id != 0 {
+            enc.varint(1, self.session_id);
+        }
+        if self.screen_id != 0 {
+            enc.varint(2, u64::from(self.screen_id));
+        }
+        if let Some(data) = &self.data {
+            enc.bytes(3, &data.encode());
+        }
+        enc.into_vec()
+    }
+
+    /// Decodes from protobuf bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PbError> {
+        let fields = decode_pb_lenient(bytes)?;
+        Ok(Self {
+            session_id: pb::varint(&fields, 1).unwrap_or(0),
+            screen_id: varint_u32(&fields, 2).unwrap_or(0),
+            data: pb::bytes(&fields, 3)
+                .map(ProtoClipData::decode)
+                .transpose()?,
+        })
+    }
+}
+
 /// `duo.screen.ProtoDrag` (wire message type [`MSG_DRAG`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProtoDrag {
@@ -1614,6 +1688,85 @@ mod tests {
         };
         let decoded_start = ProtoDrag::decode(&start.encode()).expect("decode start");
         assert_eq!(decoded_start, start);
+    }
+
+    #[test]
+    fn proto_clipboard_round_trips_text_and_ignores_non_text_items() {
+        let message = ProtoClipboard::from_text(0x1234_5678, 7, "电脑到手机");
+        let decoded = ProtoClipboard::decode(&message.encode()).unwrap();
+        assert_eq!(decoded.session_id, 0x1234_5678);
+        assert_eq!(decoded.screen_id, 7);
+        assert_eq!(decoded.text(), Some("电脑到手机"));
+
+        let bitmap_only = ProtoClipboard {
+            session_id: 1,
+            screen_id: 0,
+            data: Some(ProtoClipData {
+                files: Vec::new(),
+                items: vec![ProtoClipDataItem {
+                    format: ClipDataFormat::Bitmap,
+                    content: vec![1, 2, 3],
+                    ..ProtoClipDataItem::default()
+                }],
+            }),
+        };
+        assert_eq!(
+            ProtoClipboard::decode(&bitmap_only.encode())
+                .unwrap()
+                .text(),
+            None
+        );
+    }
+
+    #[test]
+    fn proto_clipboard_decodes_phone_text_wire_shape() {
+        // ProtoClipboard { sessionID=9, screenID=2, data=ProtoClipData {
+        //   items=[DataMessage { content="hi", size=2, textType="text/plain" }] } }
+        let item = [
+            0x12, 0x02, b'h', b'i', 0x20, 0x02, 0x2a, 0x0a, b't', b'e', b'x', b't', b'/', b'p',
+            b'l', b'a', b'i', b'n',
+        ];
+        let mut data = vec![0x1a, u8::try_from(item.len()).unwrap()];
+        data.extend_from_slice(&item);
+        let mut message = vec![0x08, 0x09, 0x10, 0x02, 0x1a];
+        message.push(u8::try_from(data.len()).unwrap());
+        message.extend_from_slice(&data);
+
+        let decoded = ProtoClipboard::decode(&message).unwrap();
+        assert_eq!(decoded.session_id, 9);
+        assert_eq!(decoded.screen_id, 2);
+        assert_eq!(decoded.text(), Some("hi"));
+    }
+
+    #[test]
+    fn keyboard_key_event_does_not_emit_an_empty_text_oneof() {
+        let message = ProtoKeyboard {
+            session_id: 9,
+            screen_id: 2,
+            key_event: Some(ProtoKeyEvent {
+                code: 29,
+                meta_info: 0,
+                down: true,
+            }),
+            text: String::new(),
+            is_android_key: true,
+        };
+        let fields = decode_pb_lenient(&message.encode()).unwrap();
+        assert!(pb::bytes(&fields, 3).is_some());
+        assert!(pb::bytes(&fields, 4).is_none());
+        assert_eq!(pb::boolean(&fields, 5), Some(true));
+
+        let text = ProtoKeyboard {
+            session_id: 9,
+            screen_id: 2,
+            key_event: None,
+            text: "你好".to_owned(),
+            is_android_key: false,
+        };
+        let fields = decode_pb_lenient(&text.encode()).unwrap();
+        assert!(pb::bytes(&fields, 3).is_none());
+        assert_eq!(pb::text(&fields, 4).as_deref(), Some("你好"));
+        assert!(pb::boolean(&fields, 5).is_none());
     }
 
     #[test]

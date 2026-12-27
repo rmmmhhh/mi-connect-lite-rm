@@ -28,11 +28,11 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Size, size};
 use mc_core::camera::CameraCropRect;
@@ -218,14 +218,22 @@ pub enum Command {
     Stop,
 }
 
+/// Maximum queued commands waiting for the Media Foundation decoder worker.
+///
+/// Bounding the channel prevents unbounded RAM growth if decode stalls; non-keyframe
+/// pictures are dropped cleanly when full while keyframes and control commands wait.
+const DECODER_QUEUE_CAPACITY: usize = 32;
+
 /// A running decoder thread.
 pub struct Decoder {
-    tx: Sender<Command>,
+    tx: std::sync::mpsc::SyncSender<Command>,
     join: Option<JoinHandle<()>>,
     /// Number of Feed/FeedAt commands enqueued. The worker drops the expensive
     /// pixel conversion for an older picture when a newer access unit is
     /// already waiting, keeping latency bounded under full-resolution load.
     latest_feed: Arc<AtomicU64>,
+    /// Fast shutdown flag checked before decoding queued frames.
+    stop: Arc<AtomicBool>,
 }
 
 impl Decoder {
@@ -288,9 +296,11 @@ impl Decoder {
         overlay_hwnd: Option<Arc<AtomicIsize>>,
         video_size: Arc<Mutex<Size<u32>>>,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(DECODER_QUEUE_CAPACITY);
         let latest_feed = Arc::new(AtomicU64::new(0));
         let worker_latest = Arc::clone(&latest_feed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
             .name("mcl-mirror-decoder".to_owned())
             .spawn(move || {
@@ -300,6 +310,7 @@ impl Decoder {
                     fit,
                     rx,
                     latest_feed: worker_latest,
+                    stop: worker_stop,
                     on_frame,
                     on_error,
                     overlay_hwnd,
@@ -311,21 +322,40 @@ impl Decoder {
             tx,
             join: Some(join),
             latest_feed,
+            stop,
         }
     }
 
     /// Queues a command; `false` once the decoder has ended.
     pub fn send(&self, command: Command) -> bool {
-        if matches!(&command, Command::Feed(_) | Command::FeedAt(..)) {
-            self.latest_feed.fetch_add(1, Ordering::Relaxed);
+        let is_feed = matches!(&command, Command::Feed(_) | Command::FeedAt(..));
+        let droppable_non_keyframe = match &command {
+            Command::Feed(au) | Command::FeedAt(au, _) => !au.is_keyframe,
+            _ => false,
+        };
+        if droppable_non_keyframe {
+            match self.tx.try_send(command) {
+                Ok(()) => {
+                    self.latest_feed.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            let sent = self.tx.send(command).is_ok();
+            if sent && is_feed {
+                self.latest_feed.fetch_add(1, Ordering::Relaxed);
+            }
+            sent
         }
-        self.tx.send(command).is_ok()
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Stop);
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Command::Stop);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -416,6 +446,7 @@ struct RunContext {
     fit: (u32, u32),
     rx: Receiver<Command>,
     latest_feed: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
     on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
     overlay_hwnd: Option<Arc<AtomicIsize>>,
@@ -430,6 +461,7 @@ fn run(context: RunContext) {
         mut fit,
         rx,
         latest_feed,
+        stop,
         on_frame,
         on_error,
         overlay_hwnd,
@@ -451,8 +483,12 @@ fn run(context: RunContext) {
         let mut color_info: Option<ColorInfo> = None;
         let mut seq = 0_u64;
         let mut feed_index = 0_u64;
+        let mut last_emitted: Option<Instant> = None;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let (au, enqueued) = match command {
                 Command::FitWithin(w, h) => {
                     fit = (w, h);
@@ -522,20 +558,27 @@ fn run(context: RunContext) {
                     continue;
                 }
                 software_errors = 0;
-            } else if let Some((_, active)) = decoder.as_mut() {
-                if let Err(error) = active.decode(&au, &mut pictures) {
-                    if error.code() != MF_E_INVALIDREQUEST {
-                        eprintln!("<- mirror decode error: {}", describe(&error));
-                    }
-                    continue;
+            } else if let Some((_, active)) = decoder.as_mut()
+                && let Err(error) = active.decode(&au, &mut pictures)
+            {
+                if error.code() != MF_E_INVALIDREQUEST {
+                    eprintln!("<- mirror decode error: {}", describe(&error));
                 }
+                continue;
             }
             super::diag::record_decode(decode_started.elapsed());
             // Access units must all be decoded (P-frames depend on them), but
             // converting every stale picture makes the queue grow faster than
             // real time at full3072×2048 resolution. If newer input is already
             // queued, throw away this picture's output and catch up to latest.
-            let superseded = feed_index < latest_feed.load(Ordering::Relaxed);
+            // Dropping stale pictures is fine only while another picture is
+            // still being produced at a useful rate. If the decoder is ever
+            // slower than the input (for example an H.264 software path), the
+            // queue never empties and this check would discard every frame
+            // forever ("解出 0 帧"). Guarantee at least one emitted picture
+            // every ~16 ms even while input is still queued.
+            let superseded = feed_index < latest_feed.load(Ordering::Relaxed)
+                && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(16));
             for picture in pictures {
                 if superseded {
                     continue;
@@ -549,6 +592,7 @@ fn run(context: RunContext) {
                             convert_picture_with_color(&picture, fit, transform, color);
                         super::diag::record_convert(convert_started.elapsed());
                         super::diag::record_decoded();
+                        last_emitted = Some(Instant::now());
                         seq += 1;
                         on_frame(Frame {
                             seq,
@@ -597,6 +641,7 @@ fn run(context: RunContext) {
                         {
                             super::diag::record_convert(started.elapsed());
                             super::diag::record_decoded();
+                            last_emitted = Some(Instant::now());
                             seq += 1;
                             on_frame(Frame {
                                 seq,
@@ -629,6 +674,7 @@ fn run(context: RunContext) {
                             convert_picture_with_color(&nv12, fit, transform, color);
                         super::diag::record_convert(convert_started.elapsed());
                         super::diag::record_decoded();
+                        last_emitted = Some(Instant::now());
                         seq += 1;
                         on_frame(Frame {
                             seq,
@@ -3120,9 +3166,13 @@ mod tests {
                 break;
             }
         }
+        // Drop now cancels queued work. Wait for real output before requesting shutdown.
+        let first = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("H.264 decoder did not produce output");
         drop(decoder);
         let mut frames = 0;
-        for result in rx {
+        for result in std::iter::once(first).chain(rx) {
             let frame = result.expect("H.264 decoder failed");
             assert_eq!((frame.width, frame.height), (64, 128));
             assert_eq!(frame.bgra.len(), 64 * 128 * 4);

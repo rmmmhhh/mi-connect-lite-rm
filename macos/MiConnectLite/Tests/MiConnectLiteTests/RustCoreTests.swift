@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Security
+import SwiftUI
 import Testing
 @testable import MiConnectCore
 @testable import MiConnectMirrorKit
@@ -189,9 +190,9 @@ func githubReleaseDecodesTagAndUrl() throws {
 }
 
 @Test
-func appMetadataDefaultsToVersion021() {
-    #expect(AppMetadata.fallbackVersion == "0.2.1")
-    #expect(AppMetadata.currentVersion == "0.2.1")
+func appMetadataDefaultsToVersion030() {
+    #expect(AppMetadata.fallbackVersion == "0.3.0")
+    #expect(AppMetadata.currentVersion == "0.3.0")
     #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
 }
 
@@ -378,6 +379,48 @@ func tccProtectedPathDetectionMatchesProtectedFoldersOnly() {
     #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Desktop", home: home))
     #expect(AppModel.isMacOSTCCProtectedPath("/Users/example/Documents", home: home))
     #expect(!AppModel.isMacOSTCCProtectedPath("/Users/example/MiConnect", home: home))
+}
+
+@Test
+func legacyPeerJSONDefaultsToDiscoveryAndDiscoveryOmitsSource() throws {
+    let legacy = """
+    {"did":"9160C327","name":"Xiaomi 16","ip":"192.168.1.2","port":38911,
+     "uid_hash_hex":"AF5F","same_account":true}
+    """
+    let decoded = try JSONDecoder().decode(DiscoveredPeer.self, from: Data(legacy.utf8))
+    #expect(decoded.source == .discovery)
+    let encoded = try JSONEncoder().encode(decoded)
+    let object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    #expect(object?["source"] == nil)
+
+    let manual = DiscoveredPeer(
+        did: decoded.did, name: decoded.name, ip: decoded.ip, port: decoded.port,
+        uidHashHex: decoded.uidHashHex, sameAccount: decoded.sameAccount,
+        source: .manual
+    )
+    let manualJSON = try JSONEncoder().encode(manual)
+    let manualObject = try JSONSerialization.jsonObject(with: manualJSON) as? [String: Any]
+    #expect(manualObject?["source"] as? String == "manual")
+}
+
+@Test
+func aManualOrConnectedEndpointOutranksDiscoveryForTheSameDID() throws {
+    let discovered = DiscoveredPeer(
+        did: "9160C327", name: "Xiaomi 13", ip: "192.168.1.2", port: 384,
+        uidHashHex: "AF5F", sameAccount: true
+    )
+    let manual = DiscoveredPeer(
+        did: "9160C327", name: "Xiaomi 13", ip: "192.168.1.2", port: 37977,
+        uidHashHex: "AF5F", sameAccount: true, source: .manual
+    )
+    // A manual endpoint is more trusted than discovery for the same DID.
+    let merged = RememberedPeerStore.merge(existing: [manual], fresh: [discovered])
+    #expect(merged.count == 1)
+    #expect(merged[0].port == 37977)
+    #expect(merged[0].source == .manual)
+    let connected = manual.markedConnected()
+    let mergedAgain = RememberedPeerStore.merge(existing: [connected], fresh: [manual])
+    #expect(mergedAgain[0].source == .connected)
 }
 
 @Test
@@ -832,4 +875,245 @@ func mirrorStatusPillDoesNotWidenWindowAndHidesSentToast() {
     controller.showDragToast(phase: "sent", message: "已投放 photo.jpg")
     window.layoutIfNeeded()
     #expect(controller.statusPill.isHidden)
+}
+
+@Test
+func rustCoreFileNotificationBatcherCoalescesAndRevealsTargets() throws {
+    let first = try RustCore.pushFileReceiveNotification(
+        state: RustCore.FileReceiveNotificationState(),
+        item: RustCore.ReceivedFileItem(
+            path: "/Users/test/Downloads/IMG_001.jpg",
+            filename: "IMG_001.jpg",
+            bytes: 2048
+        ),
+        now: 10.0
+    )
+    #expect(first.notification == nil)
+    #expect((first.nextFlushDelaySecs ?? 0) > 1.0)
+
+    let second = try RustCore.pushFileReceiveNotification(
+        state: first.state,
+        item: RustCore.ReceivedFileItem(
+            path: "/Users/test/Downloads/IMG_002.jpg",
+            filename: "IMG_002.jpg",
+            bytes: 4096
+        ),
+        now: 10.5
+    )
+    let flushed = try RustCore.pollFileReceiveNotification(state: second.state, now: 11.8)
+    let notif = try #require(flushed.notification)
+    #expect(notif.notificationId == "mcl-rx-1")
+    #expect(notif.title == "已接收 2 个文件")
+    #expect(notif.body == "IMG_001.jpg、IMG_002.jpg（共 6.0 KB）")
+    #expect(notif.paths == ["/Users/test/Downloads/IMG_001.jpg", "/Users/test/Downloads/IMG_002.jpg"])
+    #expect(notif.fallbackDir == "/Users/test/Downloads")
+    #expect(!notif.isUpdate)
+
+    let target = NotificationHelper.resolveRevealTarget(
+        paths: notif.paths,
+        fallbackDir: notif.fallbackDir,
+        defaultInboxDir: "/Users/test/Downloads",
+        fileExists: { $0 == "/Users/test/Downloads/IMG_002.jpg" }
+    )
+    #expect(target == .selectFiles([URL(fileURLWithPath: "/Users/test/Downloads/IMG_002.jpg")]))
+
+    let fallbackTarget = NotificationHelper.resolveRevealTarget(
+        paths: notif.paths,
+        fallbackDir: notif.fallbackDir,
+        defaultInboxDir: "/Users/test/MiConnect",
+        fileExists: { $0 == "/Users/test/Downloads" }
+    )
+    #expect(fallbackTarget == .openFolder(URL(fileURLWithPath: "/Users/test/Downloads")))
+}
+
+@Test
+func rustCoreDeviceIdentityCatalogIncludesAllComputerOptions() throws {
+    let catalog = try RustCore.deviceIdentityCatalog()
+    #expect(catalog.defaultDeviceType == 14)
+    #expect(catalog.options.map(\.deviceType) == [21, 14, 13, 15, 16, 17])
+}
+
+@Test
+func managedNativeServiceStopWaitsForInFlightClipboardConnect() async throws {
+    let inbox = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mcl-stop-race-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: inbox) }
+
+    let service = try ManagedNativeService(
+        config: ServiceConfig(
+            deviceName: "RaceTestMac",
+            inboxDir: inbox.path,
+            autoAccept: true,
+            notificationSync: false,
+            clipboardEnabled: true,
+            externalClipboard: true,
+            useAccount: false,
+            port: 0,
+            deviceType: 14
+        )
+    )
+
+    let connectTask = Task.detached {
+        try? service.connectClipboard(peerAddress: "127.0.0.1:9")
+    }
+    try await Task.sleep(for: .milliseconds(80))
+    service.stop()
+    _ = await connectTask.value
+    #expect(service.eventSequence() == 0)
+}
+
+@MainActor
+@Test
+func dropShelfPlanCRendersCleanlyFor2To5Devices() throws {
+    let samplePeers: [DiscoveredPeer] = [
+        DiscoveredPeer(did: "9160C327", name: "Xiaomi 16", ip: "192.168.0.106", port: 47759, uidHashHex: "AF5F", sameAccount: true, deviceType: nil),
+        DiscoveredPeer(did: "00192A40", name: "CAKEALSCOMPUTER", ip: "192.168.0.102", port: 60562, uidHashHex: "AF5F", sameAccount: true, deviceType: 21),
+        DiscoveredPeer(did: "A1B2C3D4", name: "Xiaomi Pad 7", ip: "192.168.0.108", port: 51200, uidHashHex: "AF5F", sameAccount: true, deviceType: nil),
+        DiscoveredPeer(did: "E5F60718", name: "Mac Studio", ip: "192.168.0.109", port: 58201, uidHashHex: "AF5F", sameAccount: true, deviceType: 15),
+        DiscoveredPeer(did: "99887766", name: "Redmi K80", ip: "192.168.0.115", port: 49312, uidHashHex: "0000", sameAccount: false, deviceType: nil),
+    ]
+    #expect(samplePeers[0].isComputer == false)
+    #expect(samplePeers[1].isComputer == true)
+    #expect(samplePeers[3].isComputer == true)
+    #expect(dropShelfCardSize(peerCount: 2).width == 404)
+    #expect(dropShelfCardSize(peerCount: 3).width == 484)
+    #expect(dropShelfCardSize(peerCount: 4).width == 460)
+
+    guard let outDir = ProcessInfo.processInfo.environment["MCL_RENDER_SHELF_PREVIEWS_DIR"],
+          !outDir.isEmpty
+    else { return }
+
+    let outURL = URL(fileURLWithPath: outDir, isDirectory: true)
+    try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+    let cases: [(count: Int, hoveredIndex: Int, filename: String)] = [
+        (2, 0, "shelf-2-devices.png"),
+        (3, 1, "shelf-3-devices.png"),
+        (4, 2, "shelf-4-devices.png"),
+        (5, 3, "shelf-5-devices.png"),
+    ]
+    for item in cases {
+        let subset = Array(samplePeers.prefix(item.count))
+        let hovered = subset[item.hoveredIndex].id
+        let cardView = DropShelfCardView(
+            peers: subset,
+            selectedPeerId: hovered,
+            hoveredPeerId: hovered,
+            isDropTargeted: false,
+            isDiscovering: false,
+            phase: .awaitingDrop
+        )
+        let cardSize = dropShelfCardSize(peerCount: item.count)
+        let canvasSize = NSSize(width: cardSize.width + 44, height: cardSize.height + 38)
+        let container = ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.90, green: 0.93, blue: 0.97), Color(red: 0.95, green: 0.96, blue: 0.98)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            cardView
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+
+        let hosting = NSHostingView(rootView: container)
+        hosting.frame = NSRect(origin: .zero, size: canvasSize)
+        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.layoutSubtreeIfNeeded()
+
+        let scale: CGFloat = 2.0
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(canvasSize.width * scale),
+            pixelsHigh: Int(canvasSize.height * scale),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            Issue.record("Failed to allocate bitmap for \(item.filename)")
+            continue
+        }
+        rep.size = canvasSize
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            Issue.record("Failed to encode PNG for \(item.filename)")
+            continue
+        }
+        try png.write(to: outURL.appendingPathComponent(item.filename))
+    }
+}
+
+@Test
+func macOSNotificationsTabOrderAndRustCoreNotificationCenterBridgeWork() throws {
+    #expect(RootTab.allCases.map(\.rawValue) == ["互传", "剪贴板", "通知", "账号", "设置"])
+
+    let offerJSON = #"{"kind":"file_transfer_approval_requested","offer_id":99,"peer_did":"9160C327","sender_name":"Xiaomi 16","file_count":2,"total_bytes":4096,"summary":"a.jpg 等 2 个文件"}"#
+    let decoded = try JSONDecoder().decode(NativeEvent.self, from: Data(offerJSON.utf8))
+    #expect(
+        decoded == .fileTransferApprovalRequested(
+            offerId: 99,
+            peerDid: "9160C327",
+            senderName: "Xiaomi 16",
+            fileCount: 2,
+            totalBytes: 4096,
+            summary: "a.jpg 等 2 个文件"
+        )
+    )
+
+    var prefs = NotificationPreferences()
+    prefs.durationSecs = 120
+    prefs.sound = .system(.mail)
+    prefs.requireTransferApproval = true
+    prefs.soundFile = false
+    prefs.soundClipboard = false
+    let normalized = try RustCore.normalizeNotificationPreferences(prefs)
+    #expect(normalized.durationSecs == NotificationPreferences.maxDurationSecs)
+
+    let eval = try RustCore.evaluateNotification(prefs: prefs, category: .fileApproval)
+    #expect(eval.categoryEnabled)
+    #expect(eval.shouldShowPopup)
+    #expect(!eval.shouldPlaySound)
+    #expect(eval.effectiveDurationSecs == NotificationPreferences.maxDurationSecs)
+    #expect(eval.macosSoundName == "Ping")
+
+    let connEval = try RustCore.evaluateNotification(prefs: prefs, category: .connection)
+    #expect(connEval.shouldPlaySound)
+    let clipEval = try RustCore.evaluateNotification(prefs: prefs, category: .clipboard)
+    #expect(!clipEval.shouldPlaySound)
+    let phoneEval = try RustCore.evaluateNotification(prefs: prefs, category: .phoneMessage)
+    #expect(phoneEval.shouldPlaySound)
+
+    let recorded = try RustCore.recordNotificationHistory(
+        history: NotificationHistory(),
+        item: NotificationRecord(
+            id: "offer-99",
+            category: .fileApproval,
+            title: "Xiaomi 16 请求发送文件",
+            subtitle: "需要电脑端批准",
+            body: "a.jpg 等 2 个文件",
+            timeLabel: "20:55",
+            success: false,
+            unread: true,
+            action: .approveTransfer(offerId: 99),
+            approval: .pending
+        )
+    )
+    #expect(recorded.unreadCount == 1)
+    #expect(recorded.history.items.count == 1)
+
+    // Clearing keeps pending approvals intact.
+    let kept = try RustCore.clearResolvedNotifications(history: recorded.history)
+    #expect(kept.history.items.count == 1)
+
+    let resolved = try RustCore.resolveNotificationApproval(
+        history: kept.history,
+        offerId: 99,
+        accepted: true
+    )
+    #expect(resolved.history.items.first?.approval == .accepted)
+    #expect(resolved.history.items.first?.action == .openTab(tab: "share"))
 }

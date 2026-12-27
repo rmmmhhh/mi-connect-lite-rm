@@ -58,6 +58,12 @@ impl PeerRecord {
         self.txt.as_ref().and_then(|txt| txt.advert.as_ref())
     }
 
+    /// Why the peer's `AppData` could not be decoded, if it was malformed.
+    #[must_use]
+    pub fn advert_error(&self) -> Option<mc_proto::discovery::AdvertError> {
+        self.txt.as_ref().and_then(|txt| txt.advert_error)
+    }
+
     /// The port the peer's lyra link listens on.
     ///
     /// Taken from the advert rather than the `SRV` record: the `SRV` port is the

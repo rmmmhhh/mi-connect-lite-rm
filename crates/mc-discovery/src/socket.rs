@@ -139,7 +139,7 @@ impl MdnsSocket {
     }
 }
 
-/// Interface-name fragments that mark virtual adapters (Hyper-V, WSL, ...).
+/// Interface-name fragments that mark virtual adapters (Hyper-V, WSL, VPN, containers, ...).
 ///
 /// Advertising their addresses makes phones dial unreachable IPs first, so
 /// they are filtered out of discovery just like loopback.
@@ -150,9 +150,47 @@ const VIRTUAL_IF_HINTS: &[&str] = &[
     "vmware",
     "virtualbox",
     "docker",
+    "podman",
+    "virbr",
+    "veth",
+    "br-",
+    "cni",
+    "flannel",
+    "zerotier",
+    "tailscale",
+    "wireguard",
+    "wintun",
     "loopback",
     "tap-",
 ];
+
+/// Interface-name prefixes that mark virtual tunnels / mesh VPN adapters.
+const VIRTUAL_IF_PREFIXES: &[&str] = &["tun", "tap", "wg", "zt"];
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+    {
+        return false;
+    }
+    // RFC 2544 benchmarking / proxy TUN fake-IP pool (198.18.0.0/15).
+    let [a, b, ..] = ip.octets();
+    !(a == 198 && (b == 18 || b == 19))
+}
+
+fn is_usable_lan_interface(name: &str, ip: Ipv4Addr) -> bool {
+    if !is_usable_lan_ipv4(ip) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !VIRTUAL_IF_HINTS.iter().any(|hint| lower.contains(hint))
+        && !VIRTUAL_IF_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+}
 
 /// Every reachable non-loopback, non-virtual IPv4 address this host has.
 #[must_use]
@@ -162,14 +200,11 @@ pub fn local_ipv4() -> Vec<Ipv4Addr> {
     };
     let mut addresses: Vec<Ipv4Addr> = interfaces
         .into_iter()
-        .filter(|interface| !interface.is_loopback())
-        .filter(|interface| {
-            let name = interface.name.to_ascii_lowercase();
-            !VIRTUAL_IF_HINTS.iter().any(|hint| name.contains(hint))
-        })
         .filter_map(|interface| match interface.addr {
-            if_addrs::IfAddr::V4(v4) => Some(v4.ip),
-            if_addrs::IfAddr::V6(_) => None,
+            if_addrs::IfAddr::V4(v4) if is_usable_lan_interface(&interface.name, v4.ip) => {
+                Some(v4.ip)
+            }
+            _ => None,
         })
         .collect();
     addresses.sort();
@@ -185,6 +220,37 @@ mod tests {
     fn constant_matches_mdns() {
         assert_eq!(MDNS_GROUP, Ipv4Addr::new(224, 0, 0, 251));
         assert_eq!(MDNS_PORT, 5353);
+    }
+
+    #[test]
+    fn usable_lan_interface_filters_vpn_virtual_and_fake_ip() {
+        assert!(is_usable_lan_interface(
+            "en0",
+            Ipv4Addr::new(192, 168, 31, 10)
+        ));
+        assert!(is_usable_lan_interface("WLAN", Ipv4Addr::new(10, 0, 0, 12)));
+        assert!(!is_usable_lan_interface(
+            "ZeroTier One [abc123]",
+            Ipv4Addr::new(10, 144, 144, 3)
+        ));
+        assert!(!is_usable_lan_interface(
+            "zt0",
+            Ipv4Addr::new(10, 144, 144, 3)
+        ));
+        assert!(!is_usable_lan_interface(
+            "Tailscale",
+            Ipv4Addr::new(100, 64, 0, 5)
+        ));
+        assert!(!is_usable_lan_interface("wg0", Ipv4Addr::new(10, 8, 0, 2)));
+        assert!(!is_usable_lan_interface(
+            "en0",
+            Ipv4Addr::new(198, 18, 0, 1)
+        ));
+        assert!(!is_usable_lan_interface(
+            "en0",
+            Ipv4Addr::new(169, 254, 1, 2)
+        ));
+        assert!(!is_usable_lan_interface("en0", Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]

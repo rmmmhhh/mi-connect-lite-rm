@@ -32,6 +32,7 @@ public struct AccountStatus: Codable, Sendable, Equatable {
     public let userIdMasked: String?
     public let uidHashHex: String
     public let certEnrolled: Bool
+    public let deviceType: UInt32?
     public let didShort: String?
     public let didLong: String?
     public let accountPath: String
@@ -43,6 +44,7 @@ public struct AccountStatus: Codable, Sendable, Equatable {
         case userIdMasked = "user_id_masked"
         case uidHashHex = "uid_hash_hex"
         case certEnrolled = "cert_enrolled"
+        case deviceType = "device_type"
         case didShort = "did_short"
         case didLong = "did_long"
         case accountPath = "account_path"
@@ -66,6 +68,28 @@ public struct QrLoginSession: Codable, Sendable, Equatable {
     }
 }
 
+/// How a peer endpoint was obtained; see the Rust `PeerSource` policy.
+public enum PeerSource: String, Codable, Sendable, Comparable {
+    /// Ordinary mDNS/BLE discovery.
+    case discovery
+    /// A manually entered address confirmed by a `Hello` probe.
+    case manual
+    /// A peer that accepted a connection at this address.
+    case connected
+
+    public static func < (lhs: PeerSource, rhs: PeerSource) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    private var rank: Int {
+        switch self {
+        case .discovery: 0
+        case .manual: 1
+        case .connected: 2
+        }
+    }
+}
+
 public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public let did: String
     public let name: String
@@ -73,9 +97,39 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
     public let port: UInt16
     public let uidHashHex: String
     public let sameAccount: Bool
+    /// Optional Lyra device type (`4`, `13..=17`, `21` for computers).
+    public var deviceType: UInt8?
+    /// Where this endpoint came from. Discovery peers decode to `.discovery`.
+    public var source: PeerSource
 
     public var id: String { "\(did)-\(ip)-\(port)" }
     public var socketAddress: String { "\(ip):\(port)" }
+
+    /// Whether this peer advertises a computer Lyra `device_type` (matches `mc_core::peers::is_computer_device_type`).
+    public var isComputer: Bool {
+        guard let dt = deviceType else { return false }
+        return dt == 4 || (13...17).contains(dt) || dt == 21
+    }
+
+    public init(
+        did: String,
+        name: String,
+        ip: String,
+        port: UInt16,
+        uidHashHex: String,
+        sameAccount: Bool,
+        deviceType: UInt8? = nil,
+        source: PeerSource = .discovery
+    ) {
+        self.did = did
+        self.name = name
+        self.ip = ip
+        self.port = port
+        self.uidHashHex = uidHashHex
+        self.sameAccount = sameAccount
+        self.deviceType = deviceType
+        self.source = source
+    }
 
     enum CodingKeys: String, CodingKey {
         case did
@@ -84,6 +138,46 @@ public struct DiscoveredPeer: Codable, Sendable, Equatable, Identifiable {
         case port
         case uidHashHex = "uid_hash_hex"
         case sameAccount = "same_account"
+        case deviceType = "device_type"
+        case source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        did = try values.decode(String.self, forKey: .did)
+        name = try values.decode(String.self, forKey: .name)
+        ip = try values.decode(String.self, forKey: .ip)
+        port = try values.decode(UInt16.self, forKey: .port)
+        uidHashHex = try values.decode(String.self, forKey: .uidHashHex)
+        sameAccount = try values.decode(Bool.self, forKey: .sameAccount)
+        deviceType = try values.decodeIfPresent(UInt8.self, forKey: .deviceType)
+        // Older caches predate the source field.
+        source = try values.decodeIfPresent(PeerSource.self, forKey: .source) ?? .discovery
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(did, forKey: .did)
+        try values.encode(name, forKey: .name)
+        try values.encode(ip, forKey: .ip)
+        try values.encode(port, forKey: .port)
+        try values.encode(uidHashHex, forKey: .uidHashHex)
+        try values.encode(sameAccount, forKey: .sameAccount)
+        if let deviceType {
+            try values.encode(deviceType, forKey: .deviceType)
+        }
+        // Omit discovery so the Swift-owned defaults cache stays readable by
+        // older builds; keep verified sources visible to the Rust merger.
+        if source != .discovery {
+            try values.encode(source, forKey: .source)
+        }
+    }
+
+    /// The same endpoint remembered as connected after the peer accepted it.
+    public func markedConnected() -> DiscoveredPeer {
+        var copy = self
+        copy.source = .connected
+        return copy
     }
 }
 
@@ -228,7 +322,9 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
     public let clipboardEnabled: Bool
     public let externalClipboard: Bool
     public let useAccount: Bool
+    public let discoverableByEveryone: Bool
     public let port: UInt16
+    public let deviceType: UInt8?
 
     public init(
         deviceName: String,
@@ -238,7 +334,9 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         clipboardEnabled: Bool = true,
         externalClipboard: Bool = true,
         useAccount: Bool = true,
-        port: UInt16 = 0
+        discoverableByEveryone: Bool = false,
+        port: UInt16 = 0,
+        deviceType: UInt8? = nil
     ) {
         self.deviceName = deviceName
         self.inboxDir = inboxDir
@@ -247,7 +345,9 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         self.clipboardEnabled = clipboardEnabled
         self.externalClipboard = externalClipboard
         self.useAccount = useAccount
+        self.discoverableByEveryone = discoverableByEveryone
         self.port = port
+        self.deviceType = deviceType
     }
 
     enum CodingKeys: String, CodingKey {
@@ -258,7 +358,9 @@ public struct ServiceConfig: Codable, Sendable, Equatable {
         case clipboardEnabled = "clipboard_enabled"
         case externalClipboard = "external_clipboard"
         case useAccount = "use_account"
+        case discoverableByEveryone = "discoverable_by_everyone"
         case port
+        case deviceType = "device_type"
     }
 }
 
@@ -292,11 +394,27 @@ public struct ServiceStatus: Codable, Sendable, Equatable {
 
 public enum NativeEvent: Decodable, Sendable, Equatable {
     case serverStarted(port: UInt16, did: String, accountHash: String)
-    case peerConnected(peerDid: String, peerAddr: String, sameAccount: Bool)
+    case peerConnected(peerDid: String, peerAddr: String, sameAccount: Bool, deviceType: UInt8?)
     case peerDisconnected(peerDid: String)
     case meshSynced(peerDid: String)
+    case fileTransferProgress(
+        transferId: String,
+        direction: String,
+        filename: String,
+        transferredBytes: UInt64,
+        totalBytes: UInt64,
+        bytesPerSec: UInt64
+    )
     case fileReceived(streamId: Int32, path: String, filename: String, bytes: UInt64, sha256Hex: String)
     case fileReceiveFailed(streamId: Int32, error: String)
+    case fileTransferApprovalRequested(
+        offerId: UInt64,
+        peerDid: String,
+        senderName: String,
+        fileCount: Int,
+        totalBytes: UInt64,
+        summary: String
+    )
     case phoneNotification(peerDid: String, package: String, appName: String, title: String, content: String, verifyCode: String?)
     case notificationSyncState(state: String, count: Int, message: String)
     case clipboardReceived(sourceDid: String, preview: String, charCount: Int, text: String)
@@ -317,11 +435,21 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
         case peerDid = "peer_did"
         case peerAddr = "peer_addr"
         case sameAccount = "same_account"
+        case deviceType = "device_type"
         case streamId = "stream_id"
+        case transferId = "transfer_id"
+        case direction
+        case transferredBytes = "transferred_bytes"
+        case totalBytes = "total_bytes"
+        case bytesPerSec = "bytes_per_sec"
         case path
         case filename
         case bytes
         case sha256Hex = "sha256_hex"
+        case offerId = "offer_id"
+        case senderName = "sender_name"
+        case fileCount = "file_count"
+        case summary
         case error
         case sourceDid = "source_did"
         case preview
@@ -349,12 +477,22 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .peerConnected(
                 peerDid: try container.decode(String.self, forKey: .peerDid),
                 peerAddr: try container.decode(String.self, forKey: .peerAddr),
-                sameAccount: try container.decode(Bool.self, forKey: .sameAccount)
+                sameAccount: try container.decode(Bool.self, forKey: .sameAccount),
+                deviceType: try container.decodeIfPresent(UInt8.self, forKey: .deviceType)
             )
         case "peer_disconnected":
             self = .peerDisconnected(peerDid: try container.decode(String.self, forKey: .peerDid))
         case "mesh_synced":
             self = .meshSynced(peerDid: try container.decode(String.self, forKey: .peerDid))
+        case "file_transfer_progress":
+            self = .fileTransferProgress(
+                transferId: try container.decode(String.self, forKey: .transferId),
+                direction: try container.decode(String.self, forKey: .direction),
+                filename: try container.decode(String.self, forKey: .filename),
+                transferredBytes: try container.decode(UInt64.self, forKey: .transferredBytes),
+                totalBytes: try container.decode(UInt64.self, forKey: .totalBytes),
+                bytesPerSec: try container.decode(UInt64.self, forKey: .bytesPerSec)
+            )
         case "file_received":
             self = .fileReceived(
                 streamId: try container.decode(Int32.self, forKey: .streamId),
@@ -367,6 +505,15 @@ public enum NativeEvent: Decodable, Sendable, Equatable {
             self = .fileReceiveFailed(
                 streamId: try container.decode(Int32.self, forKey: .streamId),
                 error: try container.decode(String.self, forKey: .error)
+            )
+        case "file_transfer_approval_requested":
+            self = .fileTransferApprovalRequested(
+                offerId: try container.decode(UInt64.self, forKey: .offerId),
+                peerDid: try container.decode(String.self, forKey: .peerDid),
+                senderName: try container.decodeIfPresent(String.self, forKey: .senderName) ?? "",
+                fileCount: try container.decode(Int.self, forKey: .fileCount),
+                totalBytes: try container.decode(UInt64.self, forKey: .totalBytes),
+                summary: try container.decode(String.self, forKey: .summary)
             )
         case "phone_notification_received":
             self = .phoneNotification(
@@ -479,6 +626,31 @@ public enum RustCore {
     struct PeerProbeBatch: Decodable, Sendable {
         let peers: [DiscoveredPeer]
         let failures: [String]
+        let evictedTargets: [String]
+
+        private enum CodingKeys: String, CodingKey {
+            case peers
+            case failures
+            case evictedTargets = "evicted_targets"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            peers = try c.decode([DiscoveredPeer].self, forKey: .peers)
+            failures = try c.decode([String].self, forKey: .failures)
+            evictedTargets = try c.decodeIfPresent([String].self, forKey: .evictedTargets) ?? []
+        }
+    }
+
+    /// The response of the one-target `probe_manual` daemon operation.
+    struct ManualPeerProbe: Decodable, Sendable {
+        let did: String
+        let name: String
+        let ip: String
+        let port: UInt16
+        let uidHashHex: String
+        let sameAccount: Bool
+        let source: PeerSource
     }
 
     private static func peerRequest<Input: Encodable, Output: Decodable>(_ request: Input) throws -> Output {
@@ -493,6 +665,296 @@ public enum RustCore {
         return try json.withCString {
             try decodeResult(mc_clipboard_policy_request($0), as: Output.self)
         }
+    }
+
+    static func hasSensitivePasteboardType(_ types: [String]) -> Bool {
+        struct Request: Encodable {
+            let operation = "has_sensitive_type"
+            let types: [String]
+        }
+        return (try? clipboardPolicyRequest(Request(types: types))) ?? false
+    }
+
+    private static func updateRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_update_request($0), as: Output.self)
+        }
+    }
+
+    struct UpdateEvaluationResponse: Decodable, Sendable {
+        let state: String
+        let latestTag: String?
+        let latestVersion: String?
+        let releaseUrl: String?
+        let title: String?
+        let message: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case state
+            case latestTag = "latest_tag"
+            case latestVersion = "latest_version"
+            case releaseUrl = "release_url"
+            case title
+            case message
+        }
+    }
+
+    static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        struct Request: Encodable {
+            let operation = "compare"
+            let lhs: String
+            let rhs: String
+        }
+        let cmp: Int32 = (try? updateRequest(Request(lhs: lhs, rhs: rhs))) ?? 0
+        if cmp < 0 { return .orderedAscending }
+        if cmp > 0 { return .orderedDescending }
+        return .orderedSame
+    }
+
+    static func evaluateReleaseResponse(
+        status: Int,
+        body: String,
+        currentVersion: String
+    ) throws -> UpdateEvaluationResponse {
+        struct Request: Encodable {
+            let operation = "evaluate"
+            let status: UInt16
+            let body: String
+            let current_version: String
+        }
+        let clamped = UInt16(clamping: status)
+        return try updateRequest(Request(
+            status: clamped,
+            body: body,
+            current_version: currentVersion
+        ))
+    }
+
+    private static func fileNotificationRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_file_notification_request($0), as: Output.self)
+        }
+    }
+
+    public struct ReceivedFileItem: Codable, Equatable, Sendable {
+        public let path: String
+        public let filename: String
+        public let bytes: UInt64
+
+        public init(path: String, filename: String, bytes: UInt64) {
+            self.path = path
+            self.filename = filename
+            self.bytes = bytes
+        }
+    }
+
+    public struct FileReceiveNotification: Codable, Equatable, Sendable {
+        public let notificationId: String
+        public let title: String
+        public let body: String
+        public let paths: [String]
+        public let primaryPath: String
+        public let fallbackDir: String
+        public let fileCount: Int
+        public let totalBytes: UInt64
+        public let isUpdate: Bool
+    }
+
+    public struct FileReceiveNotificationState: Codable, Equatable, Sendable {
+        public var batchSeq: UInt64 = 0
+        public var activeBatchId: UInt64?
+        public var files: [ReceivedFileItem] = []
+        public var hasUnflushed: Bool = false
+        public var emittedForBatch: Bool = false
+        public var firstUnflushedAt: Double?
+        public var lastReceivedAt: Double?
+
+        public init() {}
+    }
+
+    public struct FileNotificationStep: Decodable, Equatable, Sendable {
+        public let state: FileReceiveNotificationState
+        public let notification: FileReceiveNotification?
+        public let nextFlushDelaySecs: Double?
+    }
+
+    public static func pushFileReceiveNotification(
+        state: FileReceiveNotificationState,
+        item: ReceivedFileItem,
+        now: Double
+    ) throws -> FileNotificationStep {
+        struct Request: Encodable {
+            let operation = "push"
+            let state: FileReceiveNotificationState
+            let item: ReceivedFileItem
+            let now: Double
+        }
+        return try fileNotificationRequest(Request(state: state, item: item, now: now))
+    }
+
+    public static func pollFileReceiveNotification(
+        state: FileReceiveNotificationState,
+        now: Double
+    ) throws -> FileNotificationStep {
+        struct Request: Encodable {
+            let operation = "poll"
+            let state: FileReceiveNotificationState
+            let now: Double
+        }
+        return try fileNotificationRequest(Request(state: state, now: now))
+    }
+
+    private static func notificationCenterRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_notification_center_request($0), as: Output.self)
+        }
+    }
+
+    public static func normalizeNotificationPreferences(
+        _ prefs: NotificationPreferences
+    ) throws -> NotificationPreferences {
+        struct Request: Encodable {
+            let operation = "normalize_prefs"
+            let prefs: NotificationPreferences
+        }
+        return try notificationCenterRequest(Request(prefs: prefs))
+    }
+
+    public static func evaluateNotification(
+        prefs: NotificationPreferences,
+        category: NotificationCategory
+    ) throws -> NotificationEvaluation {
+        struct Request: Encodable {
+            let operation = "evaluate"
+            let prefs: NotificationPreferences
+            let category: NotificationCategory
+        }
+        return try notificationCenterRequest(Request(prefs: prefs, category: category))
+    }
+
+    public static func recordNotificationHistory(
+        history: NotificationHistory,
+        item: NotificationRecord
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_record"
+            let history: NotificationHistory
+            let item: NotificationRecord
+        }
+        return try notificationCenterRequest(Request(history: history, item: item))
+    }
+
+    public static func markAllNotificationsRead(
+        history: NotificationHistory
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_mark_all_read"
+            let history: NotificationHistory
+        }
+        return try notificationCenterRequest(Request(history: history))
+    }
+
+    public static func resolveNotificationApproval(
+        history: NotificationHistory,
+        offerId: UInt64,
+        accepted: Bool
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_resolve_approval"
+            let history: NotificationHistory
+            let offer_id: UInt64
+            let accepted: Bool
+        }
+        return try notificationCenterRequest(
+            Request(history: history, offer_id: offerId, accepted: accepted)
+        )
+    }
+
+    public static func clearResolvedNotifications(
+        history: NotificationHistory
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_clear_resolved"
+            let history: NotificationHistory
+        }
+        return try notificationCenterRequest(Request(history: history))
+    }
+
+    public static func removeNotificationHistoryItem(
+        history: NotificationHistory,
+        id: String
+    ) throws -> NotificationHistoryStep {
+        struct Request: Encodable {
+            let operation = "history_remove"
+            let history: NotificationHistory
+            let id: String
+        }
+        return try notificationCenterRequest(Request(history: history, id: id))
+    }
+
+    public struct DeviceIdentityOption: Codable, Equatable, Hashable, Identifiable, Sendable {
+        public let deviceType: UInt8
+        public let slug: String
+        public let label: String
+        public let phoneCardPreview: String
+
+        public var id: UInt8 { deviceType }
+    }
+
+    public struct DeviceIdentityCatalog: Decodable, Equatable, Sendable {
+        public let defaultDeviceType: UInt8
+        public let activeDeviceType: UInt8
+        public let options: [DeviceIdentityOption]
+    }
+
+    private static func deviceIdentityRequest<Input: Encodable, Output: Decodable>(
+        _ request: Input
+    ) throws -> Output {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try json.withCString {
+            try decodeResult(mc_device_identity_request($0), as: Output.self)
+        }
+    }
+
+    public static func deviceIdentityCatalog() throws -> DeviceIdentityCatalog {
+        struct Request: Encodable {
+            let operation = "options"
+        }
+        return try deviceIdentityRequest(Request())
+    }
+
+    @discardableResult
+    public static func setDeviceIdentity(_ deviceType: UInt8) throws -> UInt8 {
+        struct Request: Encodable {
+            let operation = "set"
+            let deviceType: UInt8
+        }
+        struct Response: Decodable {
+            let activeDeviceType: UInt8
+        }
+        let response: Response = try deviceIdentityRequest(Request(deviceType: deviceType))
+        return response.activeDeviceType
+    }
+
+    public static func enrollDeviceIdentity(
+        _ deviceType: UInt8,
+        force: Bool = false
+    ) throws -> AccountStatus {
+        struct Request: Encodable {
+            let operation = "enroll"
+            let deviceType: UInt8
+            let force: Bool
+        }
+        return try deviceIdentityRequest(Request(deviceType: deviceType, force: force))
     }
 
     public static func applyClipboardRetry(
@@ -568,17 +1030,47 @@ public enum RustCore {
     }
 
     static func probePeers(
-        targets: [String], deviceName: String, timeoutMs: UInt32 = 1500
+        targets: [String],
+        deviceName: String,
+        timeoutMs: UInt32 = 1500,
+        discovered: [DiscoveredPeer] = [],
+        cached: [DiscoveredPeer] = []
     ) throws -> PeerProbeBatch {
         struct Request: Encodable {
             let operation = "probe"
             let targets: [String]
             let device_name: String
             let timeout_ms: UInt32
+            let discovered: [DiscoveredPeer]
+            let cached: [DiscoveredPeer]
         }
         return try peerRequest(Request(
-            targets: targets, device_name: deviceName, timeout_ms: timeoutMs
+            targets: targets,
+            device_name: deviceName,
+            timeout_ms: timeoutMs,
+            discovered: discovered,
+            cached: cached
         ))
+    }
+
+    /// Probes a single `IP:port`; the result is marked `manual` by Rust.
+    static func probeManual(
+        target: String, deviceName: String, timeoutMs: UInt32 = 3000
+    ) throws -> DiscoveredPeer {
+        struct Request: Encodable {
+            let operation = "probe_manual"
+            let target: String
+            let device_name: String
+            let timeout_ms: UInt32
+        }
+        let probed: ManualPeerProbe = try peerRequest(Request(
+            target: target, device_name: deviceName, timeout_ms: timeoutMs
+        ))
+        return DiscoveredPeer(
+            did: probed.did, name: probed.name, ip: probed.ip, port: probed.port,
+            uidHashHex: probed.uidHashHex, sameAccount: probed.sameAccount,
+            source: probed.source
+        )
     }
 
     static func loadRememberedPeersFile(path: String) throws -> [DiscoveredPeer] {
@@ -681,8 +1173,10 @@ public enum RustCore {
 }
 
 public final class ManagedNativeService: @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var handle: OpaquePointer?
+    private var activeCalls: Int = 0
+    private var isStopping = false
 
     public init(config: ServiceConfig) throws {
         let data = try JSONEncoder().encode(config)
@@ -706,81 +1200,152 @@ public final class ManagedNativeService: @unchecked Sendable {
         stop()
     }
 
+    private func withHandle<T>(
+        stoppedMessage: String = "后台服务未运行",
+        _ body: (OpaquePointer) throws -> T
+    ) throws -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            throw RustCoreError.remote(stoppedMessage)
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return try body(ptr)
+    }
+
+    private func withHandleOptional<T>(
+        default defaultValue: T,
+        _ body: (OpaquePointer) -> T
+    ) -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return defaultValue
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return body(ptr)
+    }
+
     public func eventSequence() -> UInt64 {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return 0 }
-        return mc_service_event_seq(ptr)
+        withHandleOptional(default: 0) { ptr in
+            mc_service_event_seq(ptr)
+        }
     }
 
     public func status() throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务已停止")
+        try withHandle(stoppedMessage: "后台服务已停止") { ptr in
+            try RustCore.decodeResult(mc_service_status(ptr), as: ServiceStatus.self)
         }
-        return try RustCore.decodeResult(mc_service_status(ptr), as: ServiceStatus.self)
     }
 
     public func pollEvents() throws -> [NativeEvent] {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
             return []
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
         }
         return try RustCore.decodeResult(mc_service_poll_events(ptr), as: [NativeEvent].self)
     }
 
     public func connectClipboard(peerAddress: String) throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
-        }
-        return try peerAddress.withCString { cStr in
-            try RustCore.decodeResult(mc_service_connect_clipboard(ptr, cStr), as: ServiceStatus.self)
+        try withHandle { ptr in
+            try peerAddress.withCString { cStr in
+                try RustCore.decodeResult(mc_service_connect_clipboard(ptr, cStr), as: ServiceStatus.self)
+            }
         }
     }
 
     public func disconnectClipboard() throws -> ServiceStatus {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
+        try withHandle { ptr in
+            try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
         }
-        return try RustCore.decodeResult(mc_service_disconnect_clipboard(ptr), as: ServiceStatus.self)
     }
 
     public func setNotificationSync(_ enabled: Bool) -> Bool {
-        lock.withLock {
-            guard let handle else { return false }
-            return mc_service_set_notification_sync(handle, enabled)
+        withHandleOptional(default: false) { ptr in
+            mc_service_set_notification_sync(ptr, enabled)
         }
     }
 
     @discardableResult
     public func reloadNotificationConfig() -> Bool {
-        lock.withLock {
-            guard let handle else { return false }
-            return mc_service_reload_notification_config(handle)
+        withHandleOptional(default: false) { ptr in
+            mc_service_reload_notification_config(ptr)
+        }
+    }
+
+    @discardableResult
+    public func setTransferApproval(_ requireApproval: Bool) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            mc_service_set_transfer_approval(ptr, requireApproval)
+        }
+    }
+
+    @discardableResult
+    public func respondFileOffer(offerId: UInt64, accept: Bool) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            mc_service_respond_file_offer(ptr, offerId, accept)
+        }
+    }
+
+    @discardableResult
+    public func allowPeerIp(_ peerIP: String) -> Bool {
+        withHandleOptional(default: false) { ptr in
+            peerIP.withCString { cStr in
+                mc_service_allow_peer_ip(ptr, cStr)
+            }
         }
     }
 
     public func pushClipboardText(_ text: String) throws {
-        let ptr = lock.withLock { handle }
-        guard let ptr else {
-            throw RustCoreError.remote("后台服务未运行")
-        }
-        _ = try text.withCString { cStr in
-            try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+        try withHandle { ptr in
+            _ = try text.withCString { cStr in
+                try RustCore.decodeResult(mc_service_push_clipboard_text(ptr, cStr), as: Bool.self)
+            }
         }
     }
 
     @discardableResult
     public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if let rsaPubPKCS1Hex {
-            return rsaPubPKCS1Hex.withCString { cStr in
-                mc_service_update_trust_capability(ptr, cStr, touchIdAvailable)
+        withHandleOptional(default: false) { ptr in
+            if let rsaPubPKCS1Hex {
+                return rsaPubPKCS1Hex.withCString { cStr in
+                    mc_service_update_trust_capability(ptr, cStr, touchIdAvailable)
+                }
             }
+            return mc_service_update_trust_capability(ptr, nil, touchIdAvailable)
         }
-        return mc_service_update_trust_capability(ptr, nil, touchIdAvailable)
     }
 
     @discardableResult
@@ -790,19 +1355,39 @@ public final class ManagedNativeService: @unchecked Sendable {
         dataHex: String,
         errorCode: Int32
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        return dataHex.withCString { cStr in
-            mc_service_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        withHandleOptional(default: false) { ptr in
+            dataHex.withCString { cStr in
+                mc_service_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+            }
         }
     }
 
     public func stop() {
-        let taken: OpaquePointer? = lock.withLock {
-            let current = handle
-            handle = nil
-            return current
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return
         }
+        isStopping = true
+        let hasActiveCalls = activeCalls > 0
+        condition.unlock()
+
+        if hasActiveCalls {
+            // Wake any in-flight `mc_service_connect_clipboard` wait loop before
+            // draining active callers; `ptr` remains live until `activeCalls == 0`.
+            if let res = mc_service_disconnect_clipboard(ptr) {
+                mc_string_free(res)
+            }
+        }
+
+        condition.lock()
+        while activeCalls > 0 {
+            condition.wait()
+        }
+        let taken = handle
+        handle = nil
+        condition.unlock()
+
         if let taken {
             mc_service_stop(taken)
         }
@@ -980,6 +1565,9 @@ public struct MirrorStartOptions: Encodable, Sendable {
     public let useAccount: Bool
     public let trustRsaPubPKCS1Hex: String?
     public let touchIdAvailable: Bool
+    /// Whether this cast primary should also carry UniversalClipboard over its
+    /// own same-account `00150323` Mesh.
+    public let syncClipboard: Bool
 
     enum CodingKeys: String, CodingKey {
         case target
@@ -989,6 +1577,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         case useAccount = "use_account"
         case trustRsaPubPKCS1Hex = "trust_rsa_pub_pkcs1_hex"
         case touchIdAvailable = "touch_id_available"
+        case syncClipboard = "sync_clipboard"
     }
 
     public init(
@@ -998,7 +1587,8 @@ public struct MirrorStartOptions: Encodable, Sendable {
         height: UInt32 = 2400,
         useAccount: Bool = true,
         trustRsaPubPKCS1Hex: String? = nil,
-        touchIdAvailable: Bool = false
+        touchIdAvailable: Bool = false,
+        syncClipboard: Bool = false
     ) {
         self.target = target
         self.deviceName = deviceName
@@ -1007,6 +1597,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         self.useAccount = useAccount
         self.trustRsaPubPKCS1Hex = trustRsaPubPKCS1Hex
         self.touchIdAvailable = touchIdAvailable
+        self.syncClipboard = syncClipboard
     }
 }
 
@@ -1208,6 +1799,21 @@ public struct MirrorAudioPacket: Sendable {
     public let pts90kHz: UInt64?
 }
 
+public enum MirrorAudioPolicy {
+    public static var maxSubmissions: Int {
+        Int(mc_mirror_audio_max_submissions())
+    }
+
+    public static func maxQueuedFrames(sampleRate: UInt32) -> UInt32 {
+        mc_mirror_audio_max_queued_frames(sampleRate)
+    }
+
+    public static func softLimit(_ samples: UnsafeMutablePointer<Float>, count: Int) {
+        guard count > 0 else { return }
+        mc_mirror_audio_soft_limit_f32(samples, count)
+    }
+}
+
 public final class ManagedMirrorSession: @unchecked Sendable {
     private final class CallbackBox: @unchecked Sendable {
         let onVideo: @Sendable (Data, MirrorCodec, UInt64?, Bool) -> Void
@@ -1225,9 +1831,11 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
     }
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var handle: OpaquePointer?
     private var retainedBox: UnsafeMutableRawPointer?
+    private var activeCalls: Int = 0
+    private var isStopping = false
 
     public enum Display {
         case main(MirrorStartOptions)
@@ -1290,10 +1898,10 @@ public final class ManagedMirrorSession: @unchecked Sendable {
             case .main:
                 return mc_mirror_start_with_audio(cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
             case .application(let parent, _, let viewport):
-                return parent.lock.withLock {
+                return parent.withHandle(default: nil) { parentHandle in
                     if let viewport {
                         return mc_mirror_open_window_with_config(
-                            parent.handle,
+                            parentHandle,
                             cStr,
                             viewport.width,
                             viewport.height,
@@ -1305,7 +1913,7 @@ public final class ManagedMirrorSession: @unchecked Sendable {
                             &errPtr
                         )
                     }
-                    return mc_mirror_open_window(parent.handle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
+                    return mc_mirror_open_window(parentHandle, cStr, videoCallback, audioCallback, stateCallback, boxPtr, &errPtr)
                 }
             }
         }
@@ -1325,50 +1933,68 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         stop()
     }
 
+    private func withHandle<T>(default defaultValue: T, _ body: (OpaquePointer) -> T) -> T {
+        condition.lock()
+        guard !isStopping, let ptr = handle else {
+            condition.unlock()
+            return defaultValue
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return body(ptr)
+    }
+
     public func sendMouse(action: MirrorMouseAction, x: Int32, y: Int32, scrollDelta: Int32 = 0) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_mouse(ptr, action.rawValue, x, y, scrollDelta)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_mouse(ptr, action.rawValue, x, y, scrollDelta)
+        }
     }
 
     public func sendTouch(action: MirrorTouchAction, x: Int32, y: Int32) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_touch(ptr, action.rawValue, x, y)
+        }
     }
 
     public func sendTouchFrame(action: UInt32, points: [MirrorTouchPoint]) {
         let coords = points.map { McMirrorTouchPoint(x: $0.x, y: $0.y, pointer_id: $0.id) }
-        lock.withLock {
-            guard let handle else { return }
+        withHandle(default: ()) { ptr in
             _ = coords.withUnsafeBufferPointer {
-                mc_mirror_send_touch_frame(handle, action, $0.baseAddress, $0.count)
+                mc_mirror_send_touch_frame(ptr, action, $0.baseAddress, $0.count)
             }
         }
     }
 
     public func resizeApplication(width: UInt32, height: UInt32, density: UInt32 = 0) {
-        lock.withLock {
-            guard let handle else { return }
-            _ = mc_mirror_resize_window_with_density(handle, width, height, density)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_resize_window_with_density(ptr, width, height, density)
         }
     }
 
     public func sendCommand(_ command: MirrorCommandType, down: Bool) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        _ = mc_mirror_send_command(ptr, command.rawValue, down)
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_send_command(ptr, command.rawValue, down)
+        }
     }
 
     public func sendKey(code: Int32, meta: Int32, down: Bool, text: String? = nil) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        if let text {
-            text.withCString { cStr in
-                _ = mc_mirror_send_key(ptr, code, meta, down, cStr)
+        withHandle(default: ()) { ptr in
+            if let text {
+                text.withCString { cStr in
+                    _ = mc_mirror_send_key(ptr, code, meta, down, cStr)
+                }
+            } else {
+                _ = mc_mirror_send_key(ptr, code, meta, down, nil)
             }
-        } else {
-            _ = mc_mirror_send_key(ptr, code, meta, down, nil)
         }
     }
 
@@ -1381,30 +2007,30 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         files: [MirrorDragFile] = [],
         text: String? = nil
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if files.isEmpty && (text?.isEmpty ?? true) {
-            return mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, nil) == 0
-        }
-        struct DragPayload: Encodable {
-            let files: [MirrorDragFile]
-            let text: String?
-        }
-        guard let data = try? JSONEncoder().encode(DragPayload(files: files, text: text)),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return false
-        }
-        return json.withCString { cStr in
-            mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, cStr) == 0
+        withHandle(default: false) { ptr in
+            if files.isEmpty && (text?.isEmpty ?? true) {
+                return mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, nil) == 0
+            }
+            struct DragPayload: Encodable {
+                let files: [MirrorDragFile]
+                let text: String?
+            }
+            guard let data = try? JSONEncoder().encode(DragPayload(files: files, text: text)),
+                  let json = String(data: data, encoding: .utf8)
+            else {
+                return false
+            }
+            return json.withCString { cStr in
+                mc_mirror_send_drag(ptr, sessionId, action.rawValue, x, y, cStr) == 0
+            }
         }
     }
 
     public func sendTrustAction(bind: Bool, unlockUI: Bool = true) {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return }
-        let action: UInt32 = bind ? 1 : 2
-        _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
+        withHandle(default: ()) { ptr in
+            let action: UInt32 = bind ? 1 : 2
+            _ = mc_mirror_send_trust_action(ptr, action, unlockUI)
+        }
     }
 
     @discardableResult
@@ -1414,36 +2040,44 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         dataHex: String,
         errorCode: Int32
     ) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        return dataHex.withCString { cStr in
-            mc_mirror_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+        withHandle(default: false) { ptr in
+            dataHex.withCString { cStr in
+                mc_mirror_submit_trust_response(ptr, requestId, ok, cStr, errorCode)
+            }
         }
     }
 
     @discardableResult
     public func updateTrustCapability(rsaPubPKCS1Hex: String?, touchIdAvailable: Bool) -> Bool {
-        let ptr = lock.withLock { handle }
-        guard let ptr else { return false }
-        if let rsaPubPKCS1Hex {
-            return rsaPubPKCS1Hex.withCString { cStr in
-                mc_mirror_update_trust_capability(ptr, cStr, touchIdAvailable)
+        withHandle(default: false) { ptr in
+            if let rsaPubPKCS1Hex {
+                return rsaPubPKCS1Hex.withCString { cStr in
+                    mc_mirror_update_trust_capability(ptr, cStr, touchIdAvailable)
+                }
             }
+            return mc_mirror_update_trust_capability(ptr, nil, touchIdAvailable)
         }
-        return mc_mirror_update_trust_capability(ptr, nil, touchIdAvailable)
     }
 
     public func stop() {
-        let taken: (OpaquePointer?, UnsafeMutableRawPointer?) = lock.withLock {
-            let pair = (handle, retainedBox)
-            handle = nil
-            retainedBox = nil
-            return pair
+        condition.lock()
+        guard !isStopping, handle != nil || retainedBox != nil else {
+            condition.unlock()
+            return
         }
-        if let handlePtr = taken.0 {
+        isStopping = true
+        while activeCalls > 0 {
+            condition.wait()
+        }
+        let pair = (handle, retainedBox)
+        handle = nil
+        retainedBox = nil
+        condition.unlock()
+
+        if let handlePtr = pair.0 {
             mc_mirror_stop(handlePtr)
         }
-        if let boxPtr = taken.1 {
+        if let boxPtr = pair.1 {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
         }
     }

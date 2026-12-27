@@ -15,6 +15,7 @@ use mc_daemon::native_camera::{CameraSessionCommand, CameraStreamEvent};
 use mc_mirror::input::fit_rect;
 
 use crate::mirror::decoder::FrameTransform;
+use crate::ui::{self, argb};
 
 use super::{CameraLink, CameraSession};
 
@@ -98,23 +99,28 @@ impl CameraView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(TICK_MS))
                     .await;
-                let _ = this.update(cx, |view, cx| {
-                    let changed = view.fold_events();
-                    let new_frame = view.new_frame_arrived();
-                    if new_frame && !view.first_frame_logged {
-                        view.first_frame_logged = true;
-                        camera_log(
-                            "INFO",
-                            &format!(
-                                "手机相机已收到首帧画面（{}×{}）",
-                                view.video.width, view.video.height
-                            ),
-                        );
-                    }
-                    if changed || new_frame {
-                        cx.notify();
-                    }
-                });
+                if this
+                    .update(cx, |view, cx| {
+                        let changed = view.fold_events();
+                        let new_frame = view.new_frame_arrived();
+                        if new_frame && !view.first_frame_logged {
+                            view.first_frame_logged = true;
+                            camera_log(
+                                "INFO",
+                                &format!(
+                                    "手机相机已收到首帧画面（{}×{}）",
+                                    view.video.width, view.video.height
+                                ),
+                            );
+                        }
+                        if changed || new_frame {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -324,26 +330,34 @@ impl CameraView {
 }
 
 fn bar_button(
+    p: &ui::Palette,
     id: &'static str,
     label: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
-    let bg: u32 = if active { 0xFF2563DB } else { 0xFF29354A };
-    let hover: u32 = if active { 0xFF3775ED } else { 0xFF384865 };
+    let (bg, hover, pressed, fg) = if active {
+        (p.accent, p.accent_hover, p.accent_pressed, p.on_accent)
+    } else {
+        (p.control, p.control_hover, p.control_pressed, p.text)
+    };
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .px(px(10.))
         .h(px(28.))
-        .rounded(px(7.))
-        .bg(rgba(bg.rotate_left(8)))
-        .hover(move |s| s.bg(rgba(hover.rotate_left(8))))
+        .rounded(px(4.))
+        .bg(argb(bg))
+        .border_1()
+        .border_color(argb(p.control_stroke))
+        .hover(move |s| s.bg(argb(hover)))
+        .active(move |s| s.bg(argb(pressed)))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .text_size(px(12.))
-        .text_color(rgba(0xFFFFFFFF))
+        .text_color(argb(fg))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -351,6 +365,7 @@ fn bar_button(
 
 impl Render for CameraView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(_window.appearance());
         self.fold_events();
         let frame = self
             .link
@@ -461,6 +476,7 @@ impl Render for CameraView {
                     }))
                     .children(is_hevc_err.then(|| {
                         div().pt(px(8.)).child(bar_button(
+                            p,
                             "cam-overlay-install-hevc",
                             "前往 Microsoft Store 安装 HEVC 扩展（OEM）",
                             true,
@@ -492,12 +508,14 @@ impl Render for CameraView {
 
         let mut controls = vec![
             bar_button(
+                p,
                 "cam-switch-lens",
                 lens_label,
                 false,
                 cx.listener(|this, _, _, cx| this.switch_next_lens(cx)),
             ),
             bar_button(
+                p,
                 "cam-mirror",
                 if self.mirror_horizontal {
                     "镜像：开"
@@ -508,12 +526,14 @@ impl Render for CameraView {
                 cx.listener(|this, _, _, cx| this.toggle_mirror(cx)),
             ),
             bar_button(
+                p,
                 "cam-mode",
                 mode_label,
                 self.presentation.mode != CameraOrientationMode::Auto,
                 cx.listener(|this, _, _, cx| this.cycle_orientation_mode(cx)),
             ),
             bar_button(
+                p,
                 "cam-rotate",
                 rot_label,
                 self.presentation.rotation_degrees != 0,
@@ -522,6 +542,7 @@ impl Render for CameraView {
         ];
         if self.presentation.rotation_degrees != 0 {
             controls.push(bar_button(
+                p,
                 "cam-reset-rot",
                 "重置旋转",
                 false,
@@ -529,12 +550,14 @@ impl Render for CameraView {
             ));
         }
         controls.push(bar_button(
+            p,
             "cam-pin",
             if self.pinned { "已置顶" } else { "置顶" },
             self.pinned,
             cx.listener(|this, _, _, cx| this.toggle_pin(cx)),
         ));
         controls.push(bar_button(
+            p,
             "cam-local-stream",
             if self.local_stream_url.is_some() {
                 "关闭本地流"
@@ -546,6 +569,7 @@ impl Render for CameraView {
         ));
         if self.local_stream_url.is_some() {
             controls.push(bar_button(
+                p,
                 "cam-copy-url",
                 "复制流地址",
                 true,
@@ -559,9 +583,9 @@ impl Render for CameraView {
                     .w_full()
                     .px(px(10.))
                     .py(px(6.))
-                    .bg(rgba(0x362814FF))
+                    .bg(argb(p.caution_bg))
                     .border_b_1()
-                    .border_color(rgba(0x664B20FF))
+                    .border_color(argb(p.divider))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -572,7 +596,7 @@ impl Render for CameraView {
                             .flex_1()
                             .min_w(px(0.))
                             .text_size(px(12.))
-                            .text_color(rgba(0xFFE2A8FF))
+                            .text_color(argb(p.text))
                             .child(
                                 "手机相机输出 HEVC 视频流，请先安装 Windows HEVC 视频扩展（OEM）",
                             ),
@@ -583,6 +607,7 @@ impl Render for CameraView {
                             .flex_row()
                             .gap(px(4.))
                             .child(bar_button(
+                                p,
                                 "cam-install-hevc",
                                 "前往商店安装",
                                 true,
@@ -591,6 +616,7 @@ impl Render for CameraView {
                                 }),
                             ))
                             .child(bar_button(
+                                p,
                                 "cam-dismiss-hevc",
                                 "忽略",
                                 false,
@@ -625,9 +651,9 @@ impl Render for CameraView {
                     .w_full()
                     .px(px(12.))
                     .py(px(4.))
-                    .bg(rgba(0x202938FF))
+                    .bg(argb(p.bg_secondary))
                     .text_size(px(12.))
-                    .text_color(rgba(0xA8D5FFFF))
+                    .text_color(argb(p.accent_text))
                     .child(hint.clone())
             }))
             .child(
@@ -635,9 +661,9 @@ impl Render for CameraView {
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
-                    .bg(rgba(0x191F2BFF))
+                    .bg(argb(p.bg_tertiary))
                     .border_t_1()
-                    .border_color(rgba(0x313D50FF))
+                    .border_color(argb(p.divider))
                     .flex()
                     .flex_row()
                     .flex_wrap()
@@ -724,13 +750,13 @@ mod tests {
             vcx.read(|app| view.read(app).phase().clone()),
             CameraPhase::Streaming { camera_id: 1, .. }
         ));
-        vcx.update(|_, app| {
-            view.update(app, |v, cx| {
-                v.switch_next_lens(cx);
-                v.cycle_orientation_mode(cx);
-                v.rotate_clockwise(cx);
+        for id in ["cam-switch-lens", "cam-mode", "cam-rotate"] {
+            let button = vcx.debug_bounds(id).expect("camera control");
+            vcx.simulate_click(button.center(), gpui::Modifiers::none());
+            vcx.update(|window, app| {
+                let _ = window.draw(app);
             });
-        });
+        }
         let sent = commands.lock().unwrap().clone();
         assert_eq!(
             sent,

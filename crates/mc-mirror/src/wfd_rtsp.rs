@@ -93,6 +93,30 @@ pub enum WfdError {
     Timeout,
 }
 
+impl WfdError {
+    /// Whether reconnecting the RTSP control stream may recover the session.
+    ///
+    /// Windows surface a peer TCP reset as `WSAECONNRESET` (`ConnectionReset`).
+    /// A `HyperOS` mirror session can replace its WFD control connection while
+    /// the cast control channel remains alive, so the caller may reconnect to
+    /// the same RTSP server without reopening the whole mirror session.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Io(error) => matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted
+            ),
+            Self::Closed | Self::Timeout => true,
+            Self::Protocol(_) => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum RtspMessage {
     Request {
@@ -935,8 +959,96 @@ mod tests {
         assert_eq!(wait_for_stream_data(&tcp, &udp).unwrap(), (false, true));
     }
 
+    fn await_rtsp_cseq(
+        sock: &mut TcpStream,
+        reader: &mut RtspReader,
+        expected_method: &str,
+    ) -> String {
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).unwrap();
+            reader.feed(&buf[..n]);
+            while let Some(item) = reader.next_item().unwrap() {
+                if let IncomingItem::Rtsp(RtspMessage::Request {
+                    method, headers, ..
+                }) = item
+                    && method == expected_method
+                {
+                    return headers.get("cseq").unwrap().clone();
+                }
+            }
+        }
+    }
+
+    fn await_two_idr_requests(sock: &mut TcpStream, reader: &mut RtspReader) {
+        let mut buf = [0_u8; 4096];
+        let mut idr_requests = 0;
+        while idr_requests < 2 {
+            let n = sock.read(&mut buf).unwrap();
+            assert_ne!(n, 0);
+            reader.feed(&buf[..n]);
+            while let Some(item) = reader.next_item().unwrap() {
+                if let IncomingItem::Rtsp(RtspMessage::Request {
+                    method,
+                    headers,
+                    body,
+                }) = item
+                    && method == "SET_PARAMETER"
+                    && body.trim() == "wfd_idr_request"
+                {
+                    let status = if idr_requests == 0 {
+                        "451 Unsupported parameter"
+                    } else {
+                        "200 OK"
+                    };
+                    let cseq = headers.get("cseq").unwrap();
+                    write!(sock, "RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n").unwrap();
+                    idr_requests += 1;
+                }
+            }
+        }
+    }
+
+    fn build_sample_wfd_interleaved_packet() -> Vec<u8> {
+        let mut ts = Vec::new();
+        let mut pat = [0xff_u8; 188];
+        pat[..17].copy_from_slice(&[
+            0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0x00,
+        ]);
+        let mut pmt = [0xff_u8; 188];
+        pmt[..27].copy_from_slice(&[
+            0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x17, 0, 1, 0xc1, 0, 0, 0xe0, 0x10, 0xf0,
+            0x00, 0x1B, 0xe1, 0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x10, 0xf0, 0x00,
+        ]);
+        let mut audio = [0xff_u8; 188];
+        audio[..22].copy_from_slice(&[
+            0x47, 0x41, 0x10, 0x10, 0, 0, 1, 0xc0, 0, 12, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 0x01,
+            0x3f, 0xfc, 0x12, 0x34,
+        ]);
+        let mut v1 = [0xff_u8; 188];
+        let pes1 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x65\x88";
+        v1[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x10]);
+        v1[4..4 + pes1.len()].copy_from_slice(pes1);
+        let mut v2 = [0xff_u8; 188];
+        let pes2 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x41\x9a";
+        v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x11]);
+        v2[4..4 + pes2.len()].copy_from_slice(pes2);
+
+        ts.extend_from_slice(&pat);
+        ts.extend_from_slice(&pmt);
+        ts.extend_from_slice(&v1);
+        ts.extend_from_slice(&audio);
+        ts.extend_from_slice(&v2);
+
+        let mut rtp = vec![0x80, 33, 0, 1, 0, 0, 0, 90, 0, 0, 0, 1];
+        rtp.extend_from_slice(&ts);
+        let mut framed = vec![b'$', 0];
+        framed.extend_from_slice(&u16::try_from(rtp.len()).unwrap().to_be_bytes());
+        framed.extend_from_slice(&rtp);
+        framed
+    }
+
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn wfd_loopback_streams_video_and_audio_and_requests_a_fresh_keyframe() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -948,30 +1060,12 @@ mod tests {
             let mut reader = RtspReader::new();
             let mut buf = [0_u8; 4096];
 
-            // M1 OPTIONS from source -> client
+            // M1 OPTIONS from source -> client, then expect client M2 OPTIONS.
             sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
                 .unwrap();
-            // Expect client M1 200 OK + M2 OPTIONS
-            loop {
-                let n = sock.read(&mut buf).unwrap();
-                reader.feed(&buf[..n]);
-                let mut got_opt = false;
-                while let Some(item) = reader.next_item().unwrap() {
-                    if let IncomingItem::Rtsp(RtspMessage::Request {
-                        method, headers, ..
-                    }) = item
-                        && method == "OPTIONS"
-                    {
-                        let cseq = headers.get("cseq").unwrap();
-                        let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n");
-                        sock.write_all(reply.as_bytes()).unwrap();
-                        got_opt = true;
-                    }
-                }
-                if got_opt {
-                    break;
-                }
-            }
+            let cseq = await_rtsp_cseq(&mut sock, &mut reader, "OPTIONS");
+            sock.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes())
+                .unwrap();
 
             // M3 GET_PARAMETER
             sock.write_all(
@@ -999,112 +1093,22 @@ mod tests {
             );
             sock.write_all(m5_hdr.as_bytes()).unwrap();
 
-            // Expect M5 200 OK + M6 SETUP
-            let mut setup_cseq = None;
-            while setup_cseq.is_none() {
-                let n = sock.read(&mut buf).unwrap();
-                reader.feed(&buf[..n]);
-                while let Some(item) = reader.next_item().unwrap() {
-                    if let IncomingItem::Rtsp(RtspMessage::Request {
-                        method, headers, ..
-                    }) = item
-                        && method == "SETUP"
-                    {
-                        setup_cseq = headers.get("cseq").cloned();
-                    }
-                }
-            }
+            let setup_cseq = await_rtsp_cseq(&mut sock, &mut reader, "SETUP");
             let r6 = format!(
-                "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 998877;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n",
-                setup_cseq.unwrap()
+                "RTSP/1.0 200 OK\r\nCSeq: {setup_cseq}\r\nSession: 998877;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
             );
             sock.write_all(r6.as_bytes()).unwrap();
 
-            // Expect M7 PLAY
-            let mut play_cseq = None;
-            while play_cseq.is_none() {
-                let n = sock.read(&mut buf).unwrap();
-                reader.feed(&buf[..n]);
-                while let Some(item) = reader.next_item().unwrap() {
-                    if let IncomingItem::Rtsp(RtspMessage::Request {
-                        method, headers, ..
-                    }) = item
-                        && method == "PLAY"
-                    {
-                        play_cseq = headers.get("cseq").cloned();
-                    }
-                }
-            }
-            let r7 = format!(
-                "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: 998877\r\n\r\n",
-                play_cseq.unwrap()
-            );
+            let play_cseq = await_rtsp_cseq(&mut sock, &mut reader, "PLAY");
+            let r7 = format!("RTSP/1.0 200 OK\r\nCSeq: {play_cseq}\r\nSession: 998877\r\n\r\n");
             sock.write_all(r7.as_bytes()).unwrap();
 
             // PLAY requests an IDR, and the refresh flag requests another one.
-            let mut idr_requests = 0;
-            while idr_requests < 2 {
-                let n = sock.read(&mut buf).unwrap();
-                assert_ne!(n, 0);
-                reader.feed(&buf[..n]);
-                while let Some(item) = reader.next_item().unwrap() {
-                    if let IncomingItem::Rtsp(RtspMessage::Request {
-                        method,
-                        headers,
-                        body,
-                    }) = item
-                        && method == "SET_PARAMETER"
-                        && body.trim() == "wfd_idr_request"
-                    {
-                        let status = if idr_requests == 0 {
-                            "451 Unsupported parameter"
-                        } else {
-                            "200 OK"
-                        };
-                        let cseq = headers.get("cseq").unwrap();
-                        write!(sock, "RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n").unwrap();
-                        idr_requests += 1;
-                    }
-                }
-            }
+            await_two_idr_requests(&mut sock, &mut reader);
 
             // Stream PAT, PMT, AAC and H264 in RTP over TCP interleaved channel 0.
-            let mut ts = Vec::new();
-            let mut pat = [0xff_u8; 188];
-            pat[..17].copy_from_slice(&[
-                0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0x00,
-            ]);
-            let mut pmt = [0xff_u8; 188];
-            pmt[..27].copy_from_slice(&[
-                0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x17, 0, 1, 0xc1, 0, 0, 0xe0, 0x10, 0xf0,
-                0x00, 0x1B, 0xe1, 0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x10, 0xf0, 0x00,
-            ]);
-            let mut audio = [0xff_u8; 188];
-            audio[..22].copy_from_slice(&[
-                0x47, 0x41, 0x10, 0x10, 0, 0, 1, 0xc0, 0, 12, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80,
-                0x01, 0x3f, 0xfc, 0x12, 0x34,
-            ]);
-            let mut v1 = [0xff_u8; 188];
-            let pes1 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x65\x88";
-            v1[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x10]);
-            v1[4..4 + pes1.len()].copy_from_slice(pes1);
-            let mut v2 = [0xff_u8; 188];
-            let pes2 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x41\x9a";
-            v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x11]);
-            v2[4..4 + pes2.len()].copy_from_slice(pes2);
-
-            ts.extend_from_slice(&pat);
-            ts.extend_from_slice(&pmt);
-            ts.extend_from_slice(&v1);
-            ts.extend_from_slice(&audio);
-            ts.extend_from_slice(&v2);
-
-            let mut rtp = vec![0x80, 33, 0, 1, 0, 0, 0, 90, 0, 0, 0, 1];
-            rtp.extend_from_slice(&ts);
-            let mut framed = vec![b'$', 0];
-            framed.extend_from_slice(&u16::try_from(rtp.len()).unwrap().to_be_bytes());
-            framed.extend_from_slice(&rtp);
-            sock.write_all(&framed).unwrap();
+            sock.write_all(&build_sample_wfd_interleaved_packet())
+                .unwrap();
         });
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1383,5 +1387,20 @@ mod tests {
             eof_after_resp,
             "client did not shut down write side after TEARDOWN 200 OK"
         );
+    }
+
+    #[test]
+    fn connection_resets_are_recoverable_but_protocol_errors_are_not() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert!(WfdError::Io(io::Error::from(kind)).is_recoverable());
+        }
+        assert!(WfdError::Closed.is_recoverable());
+        assert!(WfdError::Timeout.is_recoverable());
+        assert!(!WfdError::Protocol("RTSP 403".to_owned()).is_recoverable());
     }
 }

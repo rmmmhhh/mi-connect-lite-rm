@@ -76,23 +76,35 @@ pub enum LoginEvent {
     Failed(String),
 }
 
-/// Re-enrolls an existing legacy certificate when its Xiaomi-signed type does
-/// not match this platform (for example a Windows install still carrying the
-/// old MacBook-typed type 14 certificate). Runs on a background thread using
-/// the stored account session; does nothing when no legacy bundle exists.
+/// Re-enrolls an existing certificate when its Xiaomi-signed type does not
+/// match the active selected `lyraDeviceType`. Runs on a background thread
+/// using the stored account session; does nothing when no mismatch exists.
 pub fn migrate_platform_identity_if_needed(
     events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
     generation: usize,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let expected = mc_proto::platform::lyra_device_type();
     let cert_path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
-    let expected = u32::from(mc_proto::platform::lyra_device_type());
     let Ok(bundle) = mc_identity::cloud_cert::IdentityCertBundle::load(&cert_path) else {
         return;
     };
-    if bundle.device_type == expected {
+    if bundle.device_type == u32::from(expected) {
         return;
     }
+    enroll_identity_for_device_type(expected, events, generation, on_change);
+}
+
+/// Enrolls a fresh Xiaomi-signed `Cert2`/`Cert3` bundle for `device_type` on a
+/// background thread using the stored account session.
+pub fn enroll_identity_for_device_type(
+    device_type: u8,
+    events: Arc<Mutex<Vec<(usize, LoginEvent)>>>,
+    generation: usize,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) {
+    let expected = u32::from(mc_proto::platform::set_lyra_device_type(device_type));
+    let cert_path = mc_identity::cloud_cert::IdentityCertBundle::default_path();
     let account_path = mc_identity::account::StoredAccount::default_path();
     let Ok(stored) = mc_identity::account::StoredAccount::load(&account_path) else {
         return;
@@ -105,9 +117,10 @@ pub fn migrate_platform_identity_if_needed(
                 let cloud_session =
                     mc_identity::cloud_cert::CloudSession::from_stored_account(&account_path)
                         .map_err(|error| format!("无法建立云端会话：{error}"))?;
-                let renewed = mc_identity::cloud_cert::enroll_device_certs(
+                let renewed = mc_identity::cloud_cert::enroll_device_certs_with_type(
                     mc_identity::cloud_cert::DEFAULT_CLOUD_ORIGIN,
                     &cloud_session,
+                    expected,
                 )
                 .map_err(|error| format!("设备身份重新签发失败：{error}"))?;
                 if renewed.device_type != expected {

@@ -494,8 +494,7 @@ pub fn post_miot_json(
         session.service_token, session.c_user_id
     );
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(CLOUD_USER_AGENT)
+    let agent: ureq::Agent = crate::http_agent_builder(CLOUD_USER_AGENT)
         .http_status_as_error(false)
         .build()
         .into();
@@ -599,16 +598,35 @@ fn cert3_pem_device_type(cert3_pem: &str) -> Result<u32, CloudCertError> {
     })
 }
 
-/// Enrolls a fresh P-256 keypair + `DidLong` with Xiaomi's cloud CA and returns an
+/// Enrolls a fresh P-256 keypair + `DidLong` with Xiaomi's cloud CA using the
+/// active platform/selected `lyraDeviceType` and returns an
 /// [`IdentityCertBundle`] ready for persistence and `AccountPairHandshake`.
 pub fn enroll_device_certs(
     origin: &str,
     session: &CloudSession,
 ) -> Result<IdentityCertBundle, CloudCertError> {
+    enroll_device_certs_with_type(
+        origin,
+        session,
+        u32::from(mc_proto::platform::lyra_device_type()),
+    )
+}
+
+/// Enrolls a fresh P-256 keypair + `DidLong` with Xiaomi's cloud CA for an
+/// explicit `device_type` (for example `4` Xiaomi PC, `21` Other PC, or
+/// `13..=17` Mac models) and returns an [`IdentityCertBundle`].
+pub fn enroll_device_certs_with_type(
+    origin: &str,
+    session: &CloudSession,
+    device_type: u32,
+) -> Result<IdentityCertBundle, CloudCertError> {
     let key = DeviceKey::generate();
     let did = generate_did_long();
     let uni_did = generate_uni_did();
-    let device_type = u32::from(mc_proto::platform::lyra_device_type());
+    let device_type = u32::from(u8::try_from(device_type).map_or_else(
+        |_| mc_proto::platform::default_lyra_device_type(),
+        mc_proto::platform::normalize_lyra_device_type,
+    ));
 
     let cert2_pem = fetch_cert2(origin, session)?;
     let cert3_pem = fetch_cert3(origin, session, &did, device_type, &uni_did, &key)?;
