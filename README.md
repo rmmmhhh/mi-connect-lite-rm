@@ -1,29 +1,30 @@
 # MiConnectLite-rm · Windows 多设备版
 
-**MiConnectLite-rm 0.2.4 正式版基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改。** 这是面向 Windows 的非官方多设备版，支持小米手机、平板与电脑互传文件、同步剪贴板、接收手机通知和投屏。手机端使用系统自带的「小米互传」，无需另装应用。
+**MiConnectLite-rm 0.2.5 正式版基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改。** 这是面向 Windows 的非官方多设备版，支持小米手机、平板与电脑互传文件、同步剪贴板、接收手机通知和投屏。手机端使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.4)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.5/MiConnectLite-0.2.5-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.5/MiConnectLite-0.2.5-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.5)
 
 适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。升级前请从托盘退出旧版。安装包和主程序均未签名。
 
-## 0.2.4 更新内容
+## 0.2.5 更新内容
 
-- **通知中心**　可查看历史通知、处理文件接收请求。手机通知移至「通知 → 通知设置」顶部，点击「设备与应用」即可为每台手机单独选择应用。
-- **文件互传**　改进接收确认与重试，保留重复文件处理和右键发送。跨账号互传时，可在可信局域网打开「设置 → 设备与隐私 → 允许所有人发现」。
-- **快传与投屏**　支持拖放到目标设备卡片，新增投屏工具栏、音量记忆和断线重连，保留 HEVC 软件解码。
+- **右键发送**　修复 Windows 11 一级右键菜单和「共享」仍指向桌面旧目录，点击后没有弹出设备选择窗口的问题。安装器会识别当前用户已注册的旧扩展，默认勾选修复。
+- **界面动画**　面板开合、导航切换、开关和滚动条可在动画中途平滑换向。减轻切页闪白，修复面板顶边露出白条的问题。关闭 Windows 动画效果后，重新打开面板即可跳过动画。
+- **通知与快传**　快传浮窗和自绘通知淡入，传输进度条平滑更新。多条通知同时出现时，窗口高度会随卡片数量调整。
+- **设置页**　长日志路径在中间省略，保留盘符和文件名。「打开日志文件」按钮保持完整，更新操作在空间不足时自动换行。
 
 > [!WARNING]
 > **Windows 10 模拟器下投屏仍有已知问题。** 此前在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑仍未显示手机画面。本版尚未在实体 Windows 10 电脑上验证投屏。
 
-[Windows 多设备版源码与使用说明](https://github.com/rmmmhhh/mi-connect-lite-rm/tree/0.2.4) · [配置文件接收](https://github.com/rmmmhhh/mi-connect-lite-rm/tree/0.2.4#配置文件接收) · [原作者 CakeAL 的项目](https://github.com/CakeAL/mi-connect-lite)
+[Windows 多设备版源码与使用说明](https://github.com/rmmmhhh/mi-connect-lite-rm/tree/0.2.5) · [配置文件接收](https://github.com/rmmmhhh/mi-connect-lite-rm/tree/0.2.5#配置文件接收) · [原作者 CakeAL 的项目](https://github.com/CakeAL/mi-connect-lite)
 
 ## 界面预览
 
 | 历史通知 | 手机通知设置 |
 | :---: | :---: |
-| [<img src="https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.4/pic/windows-notifications.png" width="390" alt="查看通知历史和接收文件记录">](https://github.com/rmmmhhh/mi-connect-lite-rm/blob/0.2.4/pic/windows-notifications.png) | [<img src="https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.4/pic/windows-notification-settings.png" width="390" alt="在通知设置中按设备选择应用">](https://github.com/rmmmhhh/mi-connect-lite-rm/blob/0.2.4/pic/windows-notification-settings.png) |
+| [<img src="https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.5/pic/windows-notifications.png" width="390" alt="查看通知历史和接收文件记录">](https://github.com/rmmmhhh/mi-connect-lite-rm/blob/0.2.5/pic/windows-notifications.png) | [<img src="https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.5/pic/windows-notification-settings.png" width="390" alt="在通知设置中按设备选择应用">](https://github.com/rmmmhhh/mi-connect-lite-rm/blob/0.2.5/pic/windows-notification-settings.png) |
 
-![Windows 多设备版右键发送](https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.4/pic/windows-send-to.png)
+![Windows 多设备版右键发送](https://raw.githubusercontent.com/rmmmhhh/mi-connect-lite-rm/0.2.5/pic/windows-send-to.png)
 
 ---
 
