@@ -1059,8 +1059,9 @@ pub fn show_panel_window() {
         return;
     };
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let click = take_click_point();
     if !visible {
-        position_panel_near(None);
+        position_panel_near(click);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }

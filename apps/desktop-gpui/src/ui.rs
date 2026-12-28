@@ -10,7 +10,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance, div,
-    ease_out_quint, px, radians, rgb, rgba,
+    px, radians, rgb, rgba,
 };
 
 /// Renders a WinUI `#AARRGGBB` colour value.
@@ -567,7 +567,24 @@ const SWITCH_KNOB: f32 = 12.0;
 const SWITCH_KNOB_HOVER: f32 = 14.0;
 const SWITCH_KNOB_PRESSED: f32 = 17.0;
 const SWITCH_KNOB_INSET: f32 = 3.0;
-const SWITCH_ANIM_MS: u64 = 167;
+
+/// Critically damped, with a stable element ID to carry velocity across reversals.
+/// Frequency is in radians/sec, tolerance in the target's units.
+pub fn spring(target: f32, frequency: f32, tolerance: f32) -> gpui::SpringAnimation<f32> {
+    gpui::SpringAnimation::new(gpui::SpringConfig::new(
+        frequency * frequency,
+        2.0 * frequency,
+        1.0,
+    ))
+    .to(target)
+    .with_epsilon(tolerance)
+}
+
+/// A gentler start than quintic ease-out, still responsive on the first frame.
+pub fn ease_motion(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    1. - (1. - t).powi(3) * (1. + 2. * t)
+}
 
 /// The state a switch frame is painted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,17 +595,6 @@ pub struct SwitchVisual {
     pub hovered: bool,
     /// The switch is being pressed.
     pub pressed: bool,
-}
-
-/// A transition the knob and fills should play: they start at `from` and end
-/// at the current state. `gen` identifies the transition, so the animation
-/// runs while the state changes and rests at its target afterwards.
-#[derive(Debug, Clone, Copy)]
-pub struct SwitchTransition {
-    /// Changes whenever the visual state changes.
-    pub epoch: u32,
-    /// The state the animation starts from.
-    pub from: SwitchVisual,
 }
 
 /// What the switch's parts do.
@@ -642,13 +648,12 @@ fn switch_track(v: SwitchVisual, p: &Palette) -> u32 {
 /// The whole row is the click target, so the pointer over the row is the
 /// switch's hover state. The knob is a circle at rest, grows to 14px on
 /// hover and stretches to 17x14 while pressed, sliding between the two ends
-/// over 167ms; the track fill steps through the Fluent hover/pressed tokens.
+/// with continuous motion; the track fill steps through the Fluent hover/pressed tokens.
 pub fn switch_row(
     id: &'static str,
     title: &str,
     subtitle: &str,
     visual: SwitchVisual,
-    transition: Option<SwitchTransition>,
     p: &Palette,
     handlers: SwitchHandlers,
 ) -> gpui::AnyElement {
@@ -659,43 +664,31 @@ pub fn switch_row(
         release,
         release_out,
     } = handlers;
-    let (kl, kt, kw, kh) = switch_knob(visual);
+    let (x, _, width, height) = switch_knob(visual);
     let knob = div()
         .id(SharedString::from(format!("{id}-knob")))
         .debug_selector(move || format!("{id}-knob"))
         .absolute()
-        .left(px(kl))
-        .top(px(kt))
-        .w(px(kw))
-        .h(px(kh))
-        .rounded(px(kh / 2.0))
         .bg(argb(if visual.on {
             p.on_accent
         } else {
             p.text_secondary
-        }));
-    let knob: gpui::AnyElement = match transition {
-        None => knob.into_any_element(),
-        Some(t) => {
-            let (fl, ft, fw, fh) = switch_knob(t.from);
-            knob.with_animation(
-                (
-                    "switch-knob",
-                    stable_hash(id).wrapping_mul(7) ^ t.epoch as usize,
-                ),
-                Animation::new(Duration::from_millis(SWITCH_ANIM_MS)).with_easing(ease_out_quint()),
-                move |el, delta| {
-                    let h = fh + (kh - fh) * delta;
-                    el.left(px(fl + (kl - fl) * delta))
-                        .top(px(ft + (kt - ft) * delta))
-                        .w(px(fw + (kw - fw) * delta))
+        }))
+        .with_spring("knob-position", spring(x, 38., 0.08), |el, x| {
+            el.left(px(x))
+        })
+        .with_spring("knob-width", spring(width, 40., 0.06), |el, w| {
+            el.map_element(|knob| knob.w(px(w)))
+        })
+        .with_spring("knob-height", spring(height, 40., 0.06), |el, h| {
+            el.map_element(|el| {
+                el.map_element(|knob| {
+                    knob.top(px((SWITCH_H - h) * 0.5))
                         .h(px(h))
-                        .rounded(px(h / 2.0))
-                },
-            )
-            .into_any_element()
-        }
-    };
+                        .rounded(px(h * 0.5))
+                })
+            })
+        });
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -906,7 +899,6 @@ fn marker_top(index: u8) -> f32 {
 /// A stable click target per page, with a sliding marker along the outside edge.
 pub fn navigation(
     selected: u8,
-    previous: u8,
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
@@ -960,7 +952,6 @@ pub fn navigation(
                     .child(label),
             )
     });
-    let from = marker_top(previous);
     let to = marker_top(selected);
     let marker = div()
         .id("seg-indicator")
@@ -971,11 +962,7 @@ pub fn navigation(
         .h(px(NAV_MARK_H))
         .rounded(px(2.))
         .bg(argb(p.accent))
-        .with_animation(
-            ("seg-indicator", usize::from(selected)),
-            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |el, delta| el.top(px(from + (to - from) * delta)),
-        );
+        .with_spring("nav-position", spring(to, 34., 0.15), |el, y| el.top(px(y)));
     div()
         .relative()
         .flex_shrink_0()
@@ -1125,58 +1112,27 @@ pub fn icon_button(
         .into_any_element()
 }
 
-/// Hover state for a fading layer.
-///
-/// The three states matter because the fade direction is encoded in the
-/// animation id: a layer that is *shown* fades in from its first frame, a
-/// layer that is *leaving* fades out, and a layer at *rest* is simply
-/// invisible. Without `Rest` a freshly rendered layer would start its
-/// "leaving" animation — fully visible — and flash for 150ms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HoverState {
-    /// Hidden; never shown, or already faded out.
-    #[default]
-    Rest,
-    /// Visible; fading in or fully shown.
-    Shown,
-    /// Fading out after the pointer left.
-    Leaving,
-}
-
-/// Shared hover flag for the fading layers.
+/// Target visibility only. The mounted spring owns the intermediate opacity.
 #[derive(Debug, Clone, Default)]
-pub struct HoverFlag(std::rc::Rc<std::cell::Cell<HoverState>>);
+pub struct HoverFlag(std::rc::Rc<std::cell::Cell<bool>>);
 
 impl HoverFlag {
-    /// A flag at rest.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The raw state, for the layer's render.
     #[must_use]
-    pub fn state(&self) -> HoverState {
+    pub fn get(&self) -> bool {
         self.0.get()
     }
 
-    /// Whether the layer should be at full strength (`Shown`).
-    #[must_use]
-    pub fn get(&self) -> bool {
-        self.0.get() == HoverState::Shown
+    pub fn set(&self, shown: bool) {
+        self.0.set(shown);
     }
 
-    /// Records a hover change: shown → `Shown`; hidden → `Leaving` if it was
-    /// `Shown`, otherwise stays at `Rest`.
-    pub fn set(&self, shown: bool) {
-        let next = if shown {
-            HoverState::Shown
-        } else if self.0.get() == HoverState::Shown {
-            HoverState::Leaving
-        } else {
-            HoverState::Rest
-        };
-        self.0.set(next);
+    fn motion(&self, frequency: f32) -> gpui::SpringAnimation<f32> {
+        spring(if self.get() { 1. } else { 0. }, frequency, 0.005)
     }
 }
 
@@ -1196,11 +1152,8 @@ fn stable_hash(key: &str) -> usize {
 
 /// A Fluent tint that *fades* in and out instead of snapping.
 ///
-/// gpui's `.hover()` pseudo-class applies instantly, which reads as a flicker
-/// next to Win11's ~100ms transitions. This paints a tinted layer and
-/// animates its opacity; the animation id carries the [`HoverState`], so
-/// showing plays the fade-in, leaving plays the fade-out and rest is simply
-/// invisible (see `HoverState` for why rest must be its own state).
+/// Keep the element mounted across pointer changes, so leaving the control
+/// mid-fade reverses the current tint without flashing the full hover color.
 ///
 /// Place it as the *first* child of a `relative()` container that has **no
 /// padding**, before the content, so it sits underneath and never intercepts
@@ -1216,7 +1169,6 @@ pub fn fade_layer(
     border: Option<u32>,
     radius: f32,
 ) -> gpui::AnyElement {
-    let state = flag.state();
     // Element ids must be stable across frames for the animation to be
     // tracked; hash the key so callers can pass borrowed strings.
     let id = stable_hash(key);
@@ -1232,40 +1184,11 @@ pub fn fade_layer(
         // outline, so only the dash segments change colour.
         layer = layer.border_1().border_dashed().border_color(argb(border));
     }
-    let duration = Duration::from_millis(150);
-    match state {
-        HoverState::Rest => layer.opacity(0.0).into_any_element(),
-        HoverState::Shown => layer
-            .with_animation(
-                fade_animation_id(key, HoverState::Shown),
-                Animation::new(duration).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
-            )
-            .into_any_element(),
-        HoverState::Leaving => layer
-            .with_animation(
-                fade_animation_id(key, HoverState::Leaving),
-                Animation::new(duration).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(1.0 - delta),
-            )
-            .into_any_element(),
-    }
-}
-
-/// Animation id for a [`fade_layer`] in `Shown` or `Leaving`.
-///
-/// The direction has to live in the id: with one id for both states a
-/// re-hover or a leave kept the finished animation state (delta = 1) and the
-/// tint snapped instead of fading. Each state's id also drops out of the
-/// element tree while the *other* state is on screen, so returning to it
-/// later restarts from delta 0; `Rest` renders no animation element at all.
-fn fade_animation_id(key: &str, state: HoverState) -> (&'static str, usize) {
-    let code = match state {
-        HoverState::Rest => 0,
-        HoverState::Shown => 1,
-        HoverState::Leaving => 2,
-    };
-    ("fade", stable_hash(key).wrapping_mul(3) + code)
+    layer
+        .with_spring(("fade", id), flag.motion(42.), |el, opacity| {
+            el.opacity(opacity)
+        })
+        .into_any_element()
 }
 
 /// [`fade_layer`] with a fill only — a hover tint.
@@ -1582,10 +1505,6 @@ pub const SCROLLBAR_THUMB_MIN: f32 = 30.0;
 pub const SCROLLBAR_RADIUS: f32 = 3.0;
 /// `ScrollBarExpandBeginTime` — hover this long before the thumb widens.
 pub const SCROLLBAR_EXPAND_DELAY_MS: u64 = 400;
-/// `ScrollBarExpandDuration` / `ScrollBarContractDuration` — width/inset slide.
-pub const SCROLLBAR_EXPAND_MS: u64 = 167;
-/// `ScrollBarOpacityChangeDuration` — fade in/out of the whole bar.
-pub const SCROLLBAR_FADE_MS: u64 = 100;
 /// `ScrollBarContractBeginTime` — shrink back this long after the pointer leaves.
 pub const SCROLLBAR_COLLAPSE_DELAY_MS: u64 = 500;
 /// `ScrollBarContractDelay` — hide the bar this long after the last activity.
@@ -1707,62 +1626,23 @@ fn scrollbar(
     let Some(metrics) = scrollbar_metrics(handle) else {
         return div().into_any_element();
     };
-    let show_state = show.state();
-    let expand_state = expanded.state();
     let fill = argb(palette.control_strong_fill);
-    let id = stable_hash(key);
-    let rest_w = SCROLLBAR_THUMB_W;
-    let rest_inset = SCROLLBAR_THUMB_INSET;
-
-    // The knob: 8px at rest, 2px in from the edge; grows to 12px flush after
-    // the column has been hovered for 400ms, over 167ms.
-    let knob_w = if expand_state == HoverState::Shown {
-        SCROLLBAR_THUMB_W_EXPANDED
-    } else {
-        rest_w
-    };
-    let knob_inset = if expand_state == HoverState::Shown {
-        0.0
-    } else {
-        rest_inset
-    };
+    // Animate width and inset in lockstep, without moving the hit area.
     let knob = div()
         .id(SharedString::from(format!("scroll-thumb-{key}")))
         .debug_selector(move || format!("scroll-thumb-{key}"))
         .absolute()
         .top(px(0.))
-        .right(px(knob_inset))
-        .w(px(knob_w))
         .h(px(metrics.thumb_h))
         .rounded(px(SCROLLBAR_RADIUS))
         .bg(fill)
-        .on_mouse_down(gpui::MouseButton::Left, handlers.thumb_press);
-    let anim = Duration::from_millis(SCROLLBAR_EXPAND_MS);
-    let knob: gpui::AnyElement = match expand_state {
-        HoverState::Rest => knob.into_any_element(),
-        HoverState::Shown => knob
-            .with_animation(
-                ("scroll-thumb", id.wrapping_mul(5) + 3),
-                Animation::new(anim).with_easing(ease_out_quint()),
-                move |el, delta| {
-                    el.w(px(rest_w + (SCROLLBAR_THUMB_W_EXPANDED - rest_w) * delta))
-                        .right(px(rest_inset - rest_inset * delta))
-                },
-            )
-            .into_any_element(),
-        HoverState::Leaving => knob
-            .with_animation(
-                ("scroll-thumb", id.wrapping_mul(5) + 4),
-                Animation::new(anim).with_easing(ease_out_quint()),
-                move |el, delta| {
-                    el.w(px(
-                        SCROLLBAR_THUMB_W_EXPANDED - (SCROLLBAR_THUMB_W_EXPANDED - rest_w) * delta
-                    ))
-                    .right(px(rest_inset * delta))
-                },
-            )
-            .into_any_element(),
-    };
+        .on_mouse_down(gpui::MouseButton::Left, handlers.thumb_press)
+        .with_spring("scroll-width", expanded.motion(38.), |el, t| {
+            el.w(px(
+                SCROLLBAR_THUMB_W + (SCROLLBAR_THUMB_W_EXPANDED - SCROLLBAR_THUMB_W) * t
+            ))
+            .right(px(SCROLLBAR_THUMB_INSET * (1. - t)))
+        });
     // The slot is the thumb's travel band; the bar's opacity lives here so
     // the whole bar fades as one while the knob's width animation stays inside.
     let slot = div()
@@ -1771,25 +1651,10 @@ fn scrollbar(
         .right(px(0.))
         .w(px(SCROLLBAR_W))
         .h(px(metrics.thumb_h))
-        .child(knob);
-    let fade = Duration::from_millis(SCROLLBAR_FADE_MS);
-    let slot: gpui::AnyElement = match show_state {
-        HoverState::Rest => slot.opacity(0.0).into_any_element(),
-        HoverState::Shown => slot
-            .with_animation(
-                ("scroll-thumb-show", id.wrapping_mul(5) + 1),
-                Animation::new(fade).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
-            )
-            .into_any_element(),
-        HoverState::Leaving => slot
-            .with_animation(
-                ("scroll-thumb-show", id.wrapping_mul(5) + 2),
-                Animation::new(fade).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(1.0 - delta),
-            )
-            .into_any_element(),
-    };
+        .child(knob)
+        .with_spring("scroll-opacity", show.motion(50.), |el, opacity| {
+            el.opacity(opacity)
+        });
     div()
         .id(SharedString::from(format!("scrollbar-{key}")))
         .debug_selector(move || format!("scrollbar-{key}"))
@@ -2607,17 +2472,18 @@ pub fn icon(glyph: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyEleme
 mod tests {
     use super::*;
 
-    /// A fade layer must play a fresh animation on every transition: the
-    /// animation direction is part of the id, so showing and leaving cannot
-    /// share one (which kept the finished state and snapped the tint).
     #[test]
-    fn fade_animation_ids_differ_per_state() {
-        let shown = fade_animation_id("send-box-hover", HoverState::Shown);
-        let leaving = fade_animation_id("send-box-hover", HoverState::Leaving);
-        let other = fade_animation_id("send-box-drag", HoverState::Shown);
-        assert_ne!(shown, leaving, "showing and leaving must use different ids");
-        assert_ne!(shown, other, "different layers must not share an id");
-        assert_ne!(leaving, other);
+    fn entry_curve_has_no_flash_or_overshoot() {
+        assert_eq!(ease_motion(0.), 0.);
+        assert_eq!(ease_motion(1.), 1.);
+        let mut last = 0.;
+        for i in 1..=100 {
+            let opacity = ease_motion(i as f32 / 100.);
+            assert!((last..=1.).contains(&opacity));
+            last = opacity;
+        }
+        assert!(ease_motion(0.1) < 0.2);
+        assert!(ease_motion(0.9) > 0.99);
     }
 
     /// The WinUI `ToggleSwitch` knob storyboards: 12x12 at rest, 14x14 on

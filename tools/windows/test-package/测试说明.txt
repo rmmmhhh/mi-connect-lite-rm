@@ -1,9 +1,16 @@
-MiConnectLite-rm 0.2.4 正式版 · Windows 10 22H2 / Windows 11 x64
+MiConnectLite-rm 0.2.5 正式版 · Windows 10 22H2 / Windows 11 x64
 项目 https://github.com/rmmmhhh/mi-connect-lite-rm
 本版基于原作者 CakeAL 的 MiConnectLite v0.3.0 更新修改。
 上游版本 https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0
 
 更新说明
+修复旧版 Windows 11 右键发送和共享入口仍指向桌面旧目录的问题。检测到旧扩展时，安装器会勾选修复，请在 Windows 权限弹窗中确认。
+修复设置页日志路径过长时按钮超出卡片的问题，关于区域的更新操作可自动换行。
+修复面板打开、收起及中途重新展开时顶部露出白条的问题。标题栏固定，仅内容区上滑。
+托盘面板、侧栏、开关和滚动条可以在动画中途换向。切换页面时保留内容亮度，减轻闪白。
+快传浮窗和自绘通知增加淡入，传输进度条平滑更新。关闭 Windows 动画效果后，重新打开面板即可跳过动画。
+
+沿用 0.2.4 功能
 通知页可查看历史、处理传输审批、设置自绘或系统通知、分类声音及停留时间。
 手机通知已移到「通知 → 通知设置」顶部。点「设备与应用」，选择手机并编辑应用名单，保存后回到通知设置。
 设置页可调整发现范围和电脑类型。默认仅同账号可发现，跨账号或未登录互传请在可信局域网打开「允许所有人发现」。
@@ -16,7 +23,7 @@ MiConnectLite-rm 0.2.4 正式版 · Windows 10 22H2 / Windows 11 x64
 Windows 10 22H2 模拟器（QEMU 虚拟机）中，手机允许投屏后仍可能没有画面。实体 Windows 10 电脑尚未验证。
 
 安装和启动
-安装版请先退出旧版，双击安装包选择「安装并运行」。桌面只创建 MiConnectLite.exe 启动器，依赖文件在 %LOCALAPPDATA%\Programs\MiConnectLite。启动器不能单独发给其他电脑，请分享安装包。已识别的旧桌面程序目录会整体备份到 %LOCALAPPDATA%\Programs\MiConnectLite-Backups。旧版已安装 Windows 11 共享扩展的，升级时请勾选更新扩展。
+安装版请先退出旧版，双击安装包选择「安装并运行」。桌面只创建 MiConnectLite.exe 启动器，依赖文件在 %LOCALAPPDATA%\Programs\MiConnectLite。启动器不能单独发给其他电脑，请分享安装包。已识别的旧桌面程序目录会整体备份到 %LOCALAPPDATA%\Programs\MiConnectLite-Backups。检测到仍指向桌面旧目录的 Windows 11 右键与共享扩展时，安装器会勾选修复，请使用当前账号确认管理员权限。已兼容的扩展会保留。
 便携版先完整解压 ZIP，再运行目录里的 MiConnectLite.exe。
 启动后点右下角托盘中的橙色图标。关闭面板会保留后台服务，退出请使用托盘右键菜单。
 手机和电脑连接同一局域网，手机开启小米互传。请使用自己的账号。请勿同时运行多个版本。已使用过 MiConnectLite 的电脑会沿用本机现有配置。

@@ -231,6 +231,7 @@ fn main() {
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
+            cx.set_reduce_motion(!tray::animations_enabled());
             // Create the panel already at its resting place (bottom-right of the
             // work area) so the very first show does not jump across the screen.
             let (panel_x, panel_y, panel_h) =
@@ -246,8 +247,8 @@ fn main() {
                     is_resizable: false,
                     show: false,
                     kind: WindowKind::PopUp,
-                    // Keep the native corners transparent during the slide.
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    // DWM owns the corners. Keep the client surface opaque during reveal.
+                    window_background: WindowBackgroundAppearance::Opaque,
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("MiConnectLite")),
                         appears_transparent: true,

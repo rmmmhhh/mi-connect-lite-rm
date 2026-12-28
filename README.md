@@ -2,11 +2,11 @@
 
 在 Windows 上与小米手机或平板互传文件、同步剪贴板、接收手机通知。多台设备可以同时连接，发文件时选接收端，通知按设备和应用分别设置。手机使用系统自带的「小米互传」，无需另装应用。
 
-**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.4/MiConnectLite-0.2.4-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.4)
+**[下载安装包 EXE](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.5/MiConnectLite-0.2.5-windows-x86_64-setup.exe)**　·　[下载便携版 ZIP](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/download/0.2.5/MiConnectLite-0.2.5-windows-x86_64.zip)　·　[更新说明与 SHA-256 校验文件](https://github.com/rmmmhhh/mi-connect-lite-rm/releases/tag/0.2.5)
 
-**0.2.4 基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改。** 新增通知中心、文件接收审批和多设备快传卡片，更新投屏工具栏与重连逻辑。手机通知已移至「通知 → 通知设置」顶部。[查看完整更新说明](CHANGELOG-Windows-0.2.4.md)
+**0.2.5 基于原作者 [CakeAL 的 MiConnectLite v0.3.0](https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0) 更新修改。** 修复 Windows 11 右键发送无响应、窗口顶部白条和设置页文字越界，改善切页、快传和通知动画。[查看完整更新说明](CHANGELOG-Windows-0.2.5.md)
 
-适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.4 正式版，安装包和主程序均未签名。
+适用于 **Windows 11 x64** 和 **Windows 10 22H2 x64**。当前版本为 0.2.5 正式版，安装包和主程序均未签名。
 
 > [!WARNING]
 > **Windows 10 模拟器下投屏有问题。** 在 Windows 10 22H2 虚拟机中，Redmi K20 Pro 允许投屏后，电脑收到了 1080 × 2340 的投屏配置，但没有显示手机画面。实体 Windows 10 电脑上的投屏效果尚未验证。
@@ -54,7 +54,7 @@
   <a href="pic/windows-send-to.png"><img src="pic/windows-send-to.png" width="760" alt="右键发送窗口，左侧是旅行计划 PDF，右侧可选择电脑 EMM 或 Redmi K70 Pro"></a>
 </p>
 
-Windows 11 的共享扩展为可选项，系统可能拒绝安装未签名的扩展。遇到这种情况，请使用经典右键菜单或「互传」页发送文件。
+Windows 11 的右键与共享扩展为可选项。若原来的发送入口点了没反应，运行安装包并保留「修复旧版右键与共享扩展」勾选，用当前账号确认管理员权限。系统可能拒绝安装未签名的扩展。遇到这种情况，请使用经典右键菜单或「互传」页发送文件。
 
 ### 文件互传与剪贴板
 

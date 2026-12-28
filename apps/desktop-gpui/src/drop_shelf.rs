@@ -11,8 +11,9 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 use mc_core::peers::DROP_SHELF_DIRECT_CARD_MAX;
 
@@ -45,6 +46,7 @@ pub struct DropShelfView {
     active_did: Option<String>,
     hovered_did: Option<String>,
     drop_over: bool,
+    drag_epoch: usize,
 }
 
 impl DropShelfView {
@@ -56,11 +58,13 @@ impl DropShelfView {
             active_did: None,
             hovered_did: None,
             drop_over: false,
+            drag_epoch: 0,
         }
     }
 
     /// Clears any previous send/error state when a new drag shows the shelf.
     pub(crate) fn reset(&mut self) {
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
         self.phase = ShelfPhase::Awaiting;
         self.active_did = None;
         self.hovered_did = None;
@@ -652,7 +656,6 @@ impl Render for DropShelfView {
             .h(px(SHELF_H))
             .rounded(px(CORNER_RADIUS))
             .overflow_hidden()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -661,6 +664,19 @@ impl Render for DropShelfView {
             .border_1()
             .border_color(argb(p.control_stroke))
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(body)
+                    .with_animation(
+                        ("shelf-entry", self.drag_epoch),
+                        Animation::new(std::time::Duration::from_millis(175))
+                            .with_easing(ui::ease_motion),
+                        |el, t| el.opacity(0.65 + 0.35 * t),
+                    ),
+            )
     }
 }

@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, size,
+    Animation, AnimationExt, App, Bounds, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    point, px, size,
 };
 use mc_core::file_notification::{FileReceiveNotification, TransferDirection, TransferProgress};
 use mc_core::notification_center::NotificationCategory;
@@ -432,10 +433,17 @@ impl Render for CustomNotifyView {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(gpui::relative(ratio))
+                                        .debug_selector(move || format!("transfer-bar-{idx}"))
                                         .min_w(px(if progress.percent > 0 { 4. } else { 0. }))
                                         .rounded(px(3.))
-                                        .bg(argb(p.accent)),
+                                        .bg(argb(p.accent))
+                                        .with_spring(
+                                            "transfer-fill",
+                                            ui::spring(ratio, 32., 0.001),
+                                            |el, fraction| {
+                                                el.w(gpui::relative(fraction.clamp(0., 1.)))
+                                            },
+                                        ),
                                 ),
                         )
                         .child(
@@ -638,7 +646,7 @@ impl Render for CustomNotifyView {
 
             let has_activation = item.activation.is_some();
             let mut card = div()
-                .id(SharedString::from(card_sel))
+                .id(SharedString::from(format!("notice-{}", item.id)))
                 .debug_selector(move || card_sel_dbg.clone())
                 .w_full()
                 .h(px(CARD_H))
@@ -654,7 +662,18 @@ impl Render for CustomNotifyView {
                         .flex_row()
                         .items_start()
                         .gap(px(6.))
-                        .child(div().flex_1().min_w(px(0.)).child(card_body))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(card_body)
+                                .with_animation(
+                                    "notice-entry",
+                                    Animation::new(Duration::from_millis(200))
+                                        .with_easing(ui::ease_motion),
+                                    |el, t| el.opacity(0.55 + 0.45 * t),
+                                ),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(close_sel))
@@ -681,6 +700,19 @@ impl Render for CustomNotifyView {
                         this.activate_card(&id_tap, window, cx);
                     }));
             }
+            if !cx.reduce_motion()
+                && let Some(expiry) = item.expires_at
+            {
+                let remaining = expiry
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f32();
+                if remaining < 0.16 {
+                    if remaining > 0. {
+                        window.request_animation_frame();
+                    }
+                    card = card.opacity(ui::ease_motion(remaining / 0.16));
+                }
+            }
             stack = stack.child(card);
         }
 
@@ -693,6 +725,46 @@ mod tests {
     use super::*;
     use crate::app::headless_serial;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn transfer_fill_moves_between_updates_without_restarting() {
+        let _serial = headless_serial();
+        let mut cx = TestAppContext::single();
+        let store = Arc::new(Mutex::new(CustomNotifyStore::default()));
+        let update = |received| {
+            store.lock().unwrap().upsert_transfer(TransferProgress::new(
+                "rx",
+                TransferDirection::Receive,
+                "test.txt",
+                received,
+                100,
+                10,
+            ));
+        };
+        update(20);
+        let shared = Arc::clone(&store);
+        let (view, _) = cx.add_window_view(move |_, _| CustomNotifyView::new(shared));
+        let handle = cx.update(|app| app.windows().into_iter().next().unwrap());
+        let mut vcx = VisualTestContext::from_window(handle, &cx);
+        vcx.simulate_resize(size(px(NOTIFY_W), px(overlay_height(1))));
+        let mut sample = |ms| {
+            vcx.executor().advance_clock(Duration::from_millis(ms));
+            vcx.update(|window, app| {
+                view.update(app, |_, cx| cx.notify());
+                let _ = window.draw(app);
+            });
+            f32::from(vcx.debug_bounds("transfer-bar-0").unwrap().size.width)
+        };
+        let start = sample(0);
+        assert!(start > 0.);
+        update(80);
+        assert_eq!(sample(0), start);
+        let middle = sample(60);
+        assert!(middle > start && middle < 4. * start);
+        update(100);
+        assert_eq!(sample(0), middle);
+        assert!((sample(400) - 5. * start).abs() < 4.);
+    }
 
     #[test]
     fn custom_notify_renders_live_speed_progress_and_triggers_file_reveal_on_click() {

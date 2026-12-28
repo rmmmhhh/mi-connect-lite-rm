@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt, AppContext, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, ease_out_quint, px,
+    div, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -54,12 +54,9 @@ const LOG_GAP: f32 = 8.0;
 const LOG_MAX_H: f32 = 220.0;
 /// How many recent log entries the tooltip shows.
 const LOG_ROWS: usize = 8;
-/// The Win11 flyout rises from the tray.
-const OPEN_ANIMATION: Duration = Duration::from_millis(200);
-const OPEN_SLIDE: f32 = 12.0;
-/// Dismissal is quicker and travels less.
-const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
-const CLOSE_SLIDE: f32 = 8.0;
+/// Hide the native window once the last fraction of the slide is subpixel.
+const CLOSE_ANIMATION: Duration = Duration::from_millis(175);
+const PANEL_SLIDE: f32 = 8.0;
 /// Which tab of the main window is showing.
 ///
 /// Mirrors the macOS app's four sections so the two shells present the same
@@ -254,27 +251,6 @@ struct ScrollbarRuntime {
     hover_gen: u64,
     /// Bumped on scroll activity and hover changes; the fade-out timer checks it.
     activity_gen: u64,
-}
-
-/// What a switch looked like on its previous frame, so a state change can
-/// animate from there and a first frame paints statically (no slide-in).
-#[derive(Debug, Clone, Copy)]
-struct SwitchPaint {
-    /// The state painted last frame.
-    last: ui::SwitchVisual,
-    /// The state the current transition starts from.
-    from: ui::SwitchVisual,
-    /// Bumped on every state change; identifies the animation.
-    epoch: u32,
-}
-
-/// The panel's visibility as the render saw it; see [`RootView::animate_reveal`].
-#[derive(Debug, Clone, Copy)]
-struct RevealState {
-    revealed: bool,
-    closing: bool,
-    reveal_epoch: usize,
-    close_epoch: usize,
 }
 
 /// Lock-screen notification subscription state, mirrored from the receiver.
@@ -527,17 +503,12 @@ pub struct RootView {
     /// Hover flags for Fluent fade transitions, keyed by element name.
     hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
 
-    /// The tab that was selected before the current one; the navigation
-    /// indicator slides from here to `tab`.
-    tab_previous: Tab,
     /// Bumped on every tab switch so the page transition replays.
     tab_epoch: usize,
     /// Whether the log drawer at the bottom is expanded.
     log_open: bool,
     /// Set while the pointer is over the close button (drives the white glyph).
     close_hovered: bool,
-    /// Bumped every time the panel is revealed, so the open animation replays.
-    reveal_epoch: usize,
     /// Whether the panel has been revealed since it was last hidden.
     revealed: bool,
     /// Whether the panel window was active since it was last shown. Focus-loss
@@ -611,6 +582,8 @@ pub struct RootView {
     custom_notify_window: Option<gpui::WindowHandle<crate::custom_notify::CustomNotifyView>>,
     /// Guard preventing duplicate notification popups while `open_window` awaits.
     custom_notify_opening: bool,
+    /// Last card count used to size the native window.
+    custom_notify_count: usize,
     /// Clickable notification history displayed in the Notifications tab.
     notification_history: NotificationHistory,
     /// Active category filter in the Notifications tab.
@@ -652,8 +625,6 @@ pub struct RootView {
     scrollbars: std::cell::RefCell<std::collections::HashMap<&'static str, ScrollbarRuntime>>,
     /// Last seen scroll offset per page, to notice wheel / drag / page scrolling.
     scroll_last_offset: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
-    /// Last painted switch state per switch id, for the knob animation.
-    switch_paints: std::cell::RefCell<std::collections::HashMap<&'static str, SwitchPaint>>,
     /// Hidden compact send shelf created at startup; shown by a global file drag.
     shelf_window: Option<gpui::WindowHandle<crate::drop_shelf::DropShelfView>>,
     /// Whether the shelf window is currently on screen.
@@ -829,7 +800,6 @@ impl RootView {
         let view = Self {
             appearance,
             close_hovered: false,
-            reveal_epoch: 0,
             settings,
             service: Service::new(),
             status: Status::Stopped,
@@ -858,7 +828,6 @@ impl RootView {
             strict_peer_refresh: false,
             next_mesh_discovery_at: None,
             hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
-            tab_previous: Tab::Share,
             tab_epoch: 0,
             log_open: false,
             banner: None,
@@ -894,6 +863,7 @@ impl RootView {
             )),
             custom_notify_window: None,
             custom_notify_opening: false,
+            custom_notify_count: 0,
             notification_history: NotificationHistory::default(),
             notification_filter: NotificationFilter::All,
             notifications_settings_open: false,
@@ -916,7 +886,6 @@ impl RootView {
             scroll_drag: None,
             scrollbars: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll_last_offset: std::cell::RefCell::new(std::collections::HashMap::new()),
-            switch_paints: std::cell::RefCell::new(std::collections::HashMap::new()),
             shelf_window: None,
             shelf_visible: false,
             shelf_hide_at: None,
@@ -1151,7 +1120,6 @@ impl RootView {
 
     fn switch_tab(&mut self, next: Tab) {
         if next != self.tab {
-            self.tab_previous = self.tab;
             self.tab = next;
             self.tab_epoch = self.tab_epoch.wrapping_add(1);
         }
@@ -1440,7 +1408,7 @@ impl RootView {
             }
             return;
         }
-        if expired_any || self.custom_notify_window.is_none() {
+        if expired_any || count != self.custom_notify_count || self.custom_notify_window.is_none() {
             self.sync_custom_notify_window(cx);
         } else if let Some(handle) = self.custom_notify_window.as_ref()
             && handle.update(cx, |_, _, cx| cx.notify()).is_err()
@@ -1456,6 +1424,7 @@ impl RootView {
             .lock()
             .map(|guard| guard.items.len())
             .unwrap_or(0);
+        self.custom_notify_count = count;
         if count == 0 {
             if let Some(handle) = self.custom_notify_window.take() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -1540,6 +1509,7 @@ impl RootView {
                     window.bounds_changed(cx);
                     cx.notify();
                 });
+                this.custom_notify_count = current_count;
                 this.custom_notify_window = Some(handle);
             });
         })
@@ -1633,10 +1603,7 @@ impl RootView {
                     if crate::tray::take_show_request()
                         || (toggle && (!view.revealed || view.closing))
                     {
-                        // Position and size the window *before* it becomes
-                        // visible: showing it first paints one frame at the
-                        // creation position and then jumps (a visible flicker).
-                        crate::tray::position_panel_near(crate::tray::take_click_point());
+                        cx.set_reduce_motion(!crate::tray::animations_enabled());
                         view.reveal();
                         crate::tray::show_panel_window();
                         changed = true;
@@ -1747,7 +1714,6 @@ impl RootView {
     fn reveal(&mut self) {
         self.revealed = true;
         self.closing = false;
-        self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
         self.auto_close_at = None;
         self.kept_panel_for_drag = false;
         self.reactivate_panel_at = None;
@@ -1771,7 +1737,7 @@ impl RootView {
             schedule_idle_working_set_trim();
             return;
         }
-        if !crate::tray::animations_enabled() {
+        if cx.reduce_motion() || !crate::tray::animations_enabled() {
             crate::tray::hide_panel();
             self.revealed = false;
             schedule_idle_working_set_trim();
@@ -4577,7 +4543,6 @@ impl RootView {
             6 | 7 => Tab::Notifications,
             _ => Tab::from_index(tab),
         };
-        self.tab_previous = self.tab;
         self.tab = next;
         self.tab_epoch = self.tab_epoch.wrapping_add(1);
         cx.notify();
@@ -4650,8 +4615,7 @@ impl RootView {
             "扫描本窗口的二维码",
             "在手机上点「确认登录」",
         ];
-        let reveal = self.reveal_state();
-        let root = div()
+        div()
             .debug_selector(|| "login-root".into())
             .size_full()
             .bg(argb(p.bg))
@@ -4660,61 +4624,63 @@ impl RootView {
             .flex_col()
             .child(self.render_titlebar(p, cx))
             .child(
-                div()
-                    .id("login-scroll")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.))
-                    .pt(px(20.))
-                    .px(px(ui::PAGE_PAD))
-                    .child(
-                        div()
-                            .text_size(px(ui::SUBTITLE.size))
-                            .line_height(px(ui::SUBTITLE.line))
-                            .font_weight(ui::SUBTITLE.weight)
-                            .child("扫码登录小米账号"),
-                    )
-                    .child(
-                        // The code sits on a true white card in both themes.
-                        div()
-                            .debug_selector(|| "qr-card".into())
-                            .flex_shrink_0()
-                            .p(px(8.))
-                            .rounded(px(8.))
-                            .bg(opaque(0xFF_FF_FF))
-                            .border_1()
-                            .border_color(argb(p.card_stroke))
-                            .flex()
-                            .flex_col()
-                            .children(rows)
-                            .with_animation(
-                                ("qr-card", self.login_generation),
-                                Animation::new(Duration::from_millis(220))
-                                    .with_easing(ease_out_quint()),
-                                |el, delta| el.opacity(delta),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(ui::CAPTION.size))
-                            .line_height(px(ui::CAPTION.line))
-                            .text_color(argb(p.text_secondary))
-                            .text_center()
-                            .max_w(px(320.))
-                            .child(tips.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .rounded(px(ui::CARD_RADIUS))
-                            .bg(argb(p.layer))
-                            .p(px(14.))
-                            .child(ui::step_list(&steps, p)),
-                    ),
+                self.reveal_content(
+                    div()
+                        .id("login-scroll")
+                        .overflow_y_scroll()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.))
+                        .pt(px(20.))
+                        .px(px(ui::PAGE_PAD))
+                        .child(
+                            div()
+                                .text_size(px(ui::SUBTITLE.size))
+                                .line_height(px(ui::SUBTITLE.line))
+                                .font_weight(ui::SUBTITLE.weight)
+                                .child("扫码登录小米账号"),
+                        )
+                        .child(
+                            // The code sits on a true white card in both themes.
+                            div()
+                                .debug_selector(|| "qr-card".into())
+                                .flex_shrink_0()
+                                .p(px(8.))
+                                .rounded(px(8.))
+                                .bg(opaque(0xFF_FF_FF))
+                                .border_1()
+                                .border_color(argb(p.card_stroke))
+                                .flex()
+                                .flex_col()
+                                .children(rows)
+                                .with_animation(
+                                    ("qr-card", self.login_generation),
+                                    Animation::new(Duration::from_millis(220))
+                                        .with_easing(ui::ease_motion),
+                                    |el, delta| el.opacity(delta),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui::CAPTION.size))
+                                .line_height(px(ui::CAPTION.line))
+                                .text_color(argb(p.text_secondary))
+                                .text_center()
+                                .max_w(px(320.))
+                                .child(tips.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded(px(ui::CARD_RADIUS))
+                                .bg(argb(p.layer))
+                                .p(px(14.))
+                                .child(ui::step_list(&steps, p)),
+                        ),
+                ),
             )
             .child(
                 div()
@@ -4732,9 +4698,8 @@ impl RootView {
                         p,
                         cancel,
                     )),
-            );
-        // The login page replaces the panel and shares its slide.
-        Self::animate_reveal(root, reveal)
+            )
+            .into_any_element()
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -5826,6 +5791,8 @@ impl RootView {
         {
             return self.render_notification_apps(editor, p, cx);
         }
+        let tint = p.accent_tint(0x22);
+        let settings = self.notifications_settings_open;
         let sub_switch = div()
             .w_full()
             .p(px(3.))
@@ -5846,11 +5813,6 @@ impl RootView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(argb(if !self.notifications_settings_open {
-                        p.accent_tint(0x22)
-                    } else {
-                        0x0000_0000
-                    }))
                     .text_size(px(ui::CAPTION.size))
                     .line_height(px(ui::CAPTION.line))
                     .font_weight(if !self.notifications_settings_open {
@@ -5868,7 +5830,16 @@ impl RootView {
                         this.notifications_settings_open = false;
                         cx.notify();
                     }))
-                    .child("历史通知"),
+                    .child("历史通知")
+                    .with_spring(
+                        "notif-history-fill",
+                        ui::spring(if !settings { 1. } else { 0. }, 38., 0.005),
+                        move |el, t| {
+                            let mut fill = argb(tint);
+                            fill.a *= t;
+                            el.bg(fill)
+                        },
+                    ),
             )
             .child(
                 div()
@@ -5880,11 +5851,6 @@ impl RootView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(argb(if self.notifications_settings_open {
-                        p.accent_tint(0x22)
-                    } else {
-                        0x0000_0000
-                    }))
                     .text_size(px(ui::CAPTION.size))
                     .line_height(px(ui::CAPTION.line))
                     .font_weight(if self.notifications_settings_open {
@@ -5902,7 +5868,16 @@ impl RootView {
                         this.notifications_settings_open = true;
                         cx.notify();
                     }))
-                    .child("通知设置"),
+                    .child("通知设置")
+                    .with_spring(
+                        "notif-settings-fill",
+                        ui::spring(if settings { 1. } else { 0. }, 38., 0.005),
+                        move |el, t| {
+                            let mut fill = argb(tint);
+                            fill.a *= t;
+                            el.bg(fill)
+                        },
+                    ),
             );
 
         if self.notifications_settings_open {
@@ -7734,12 +7709,20 @@ impl RootView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .child(caption(
-                                &crate::logger::log_path().to_string_lossy(),
-                                p.text_secondary,
-                            ))
-                            .child(ui::hyperlink_button(
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                ui::text(ui::CAPTION)
+                                    .debug_selector(|| "settings-log-path".into())
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .text_color(argb(p.text_secondary))
+                                    .child(crate::logger::log_path().to_string_lossy().into_owned()),
+                            )
+                            .child(div().flex_none().child(ui::hyperlink_button(
                                 SharedString::from("settings-open-log"),
                                 Some(ui::Icon::DocumentText),
                                 "打开日志文件",
@@ -7752,7 +7735,7 @@ impl RootView {
                                         .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
                                     crate::tray::reveal_in_explorer(&path, &parent);
                                 }),
-                            ))
+                            )))
                             .into_any_element(),
                     ],
                 ),
@@ -7816,6 +7799,7 @@ impl RootView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(ui::button(
@@ -8158,30 +8142,6 @@ impl RootView {
             hovered: hover.get(),
             pressed: pressed.get(),
         };
-        let transition = {
-            let mut paints = self.switch_paints.borrow_mut();
-            if let Some(paint) = paints.get_mut(id) {
-                if paint.last != visual {
-                    paint.from = paint.last;
-                    paint.last = visual;
-                    paint.epoch += 1;
-                }
-                Some(ui::SwitchTransition {
-                    epoch: paint.epoch,
-                    from: paint.from,
-                })
-            } else {
-                paints.insert(
-                    id,
-                    SwitchPaint {
-                        last: visual,
-                        from: visual,
-                        epoch: 0,
-                    },
-                );
-                None
-            }
-        };
         let hover_listener = {
             let hover = hover.clone();
             cx.listener(move |_, hovered: &bool, _window, cx| {
@@ -8223,7 +8183,6 @@ impl RootView {
             title,
             subtitle,
             visual,
-            transition,
             p,
             ui::SwitchHandlers {
                 click: Box::new(on_toggle),
@@ -8329,7 +8288,7 @@ impl RootView {
             .children(rows)
             .with_animation(
                 ("log-tooltip", self.log_epoch),
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(160)).with_easing(ui::ease_motion),
                 |el, delta| {
                     el.opacity(delta)
                         .bottom(px(ui::STATUS_BAR_H + LOG_GAP + 6. * (1. - delta)))
@@ -8388,8 +8347,6 @@ impl Render for RootView {
             crate::request_quit(cx);
         });
 
-        // A short fade on tab change: Fluent pages cross-fade rather than
-        // snapping. The epoch in the animation id restarts it per switch.
         let page = div()
             .debug_selector({
                 let tab = self.tab;
@@ -8408,17 +8365,14 @@ impl Render for RootView {
                 Tab::Account => self.render_account(p, cx),
                 Tab::Settings => self.render_settings(p, cx),
             });
-        // The page cross-fades on a tab switch. The very first frame of the
-        // process is the window's own flyout motion, though; a page fade on
-        // top of it made the content appear to fly in separately from the
-        // frame, so epoch 0 paints the page statically.
+        // Keep the destination legible even on the first frame of rapid switching.
         let content: gpui::AnyElement = if self.tab_epoch == 0 {
             page.into_any_element()
         } else {
             page.with_animation(
                 ("page", self.tab_epoch),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta),
+                Animation::new(Duration::from_millis(200)).with_easing(ui::ease_motion),
+                |el, t| el.opacity(0.65 + 0.35 * t),
             )
             .into_any_element()
         };
@@ -8458,8 +8412,7 @@ impl Render for RootView {
             Vec::new()
         };
 
-        let reveal = self.reveal_state();
-        let root = div()
+        div()
             .relative()
             .size_full()
             .flex()
@@ -8484,7 +8437,6 @@ impl Render for RootView {
                     .flex()
                     .child(ui::navigation(
                         self.tab.index(),
-                        self.tab_previous.index(),
                         p,
                         move |index, window, cx| on_select(&index, window, cx),
                     ))
@@ -8497,7 +8449,7 @@ impl Render for RootView {
                             .overflow_hidden()
                             .children(self.device_switcher(p, cx))
                             .children(banner)
-                            .child(content),
+                            .child(self.reveal_content(content)),
                     ),
             )
             .child(ui::status_bar(
@@ -8507,44 +8459,41 @@ impl Render for RootView {
                 toggle_log,
                 quit,
             ))
-            .children(log_overlay);
-        Self::animate_reveal(root, reveal)
+            .children(log_overlay)
+            .into_any_element()
     }
 }
 
 impl RootView {
-    /// The panel's open/close state as the render saw it.
-    fn reveal_state(&self) -> RevealState {
-        RevealState {
-            revealed: self.revealed,
-            closing: self.closing,
-            reveal_epoch: self.reveal_epoch,
-            close_epoch: self.close_epoch,
-        }
-    }
-
-    /// Windows can present the last frame before GPUI gets a redraw.
-    /// Keep the panel painted throughout the slide and hide only via SW_HIDE.
-    fn animate_reveal(root: gpui::Div, reveal: RevealState) -> gpui::AnyElement {
-        let root = root.relative();
-        if !reveal.revealed {
-            return root.into_any_element();
-        }
-        if reveal.closing {
-            return root
-                .with_animation(
-                    ("panel-close", reveal.close_epoch),
-                    Animation::new(CLOSE_ANIMATION).with_easing(gpui::ease_in_out),
-                    move |el, delta| el.top(px(delta * CLOSE_SLIDE)),
-                )
-                .into_any_element();
-        }
-        root.with_animation(
-            ("panel-open", reveal.reveal_epoch),
-            Animation::new(OPEN_ANIMATION).with_easing(ease_out_quint()),
-            move |el, delta| el.top(px((1.0 - delta) * OPEN_SLIDE)),
+    /// Keep the window background and titlebar stationary. Windows may show
+    /// the last frame before GPUI redraws, so only slide inside a clipped slot.
+    fn reveal_content(&self, content: impl IntoElement) -> gpui::Div {
+        let revealed = self.revealed;
+        let visible = revealed && !self.closing;
+        let mut slide = ui::spring(
+            if visible { 1. } else { 0. },
+            if visible { 26. } else { 34. },
+            0.005,
         )
-        .into_any_element()
+        .from(0.);
+        if !revealed {
+            slide = slide.playback(gpui::SpringPlayback::Completed);
+        }
+        div().flex_1().min_h(px(0.)).overflow_hidden().child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(content)
+                .with_spring("panel-position", slide, move |el, t| {
+                    if revealed {
+                        el.top(px((1. - t) * PANEL_SLIDE))
+                    } else {
+                        el
+                    }
+                }),
+        )
     }
 }
 
@@ -8858,6 +8807,24 @@ mod headless {
             ),
             "{indicator:?} vs {tab:?}"
         );
+    }
+
+    #[test]
+    fn navigation_retargets_from_the_current_frame_and_respects_reduced_motion() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.cx.update(|_, app| app.set_reduce_motion(false));
+        let start = top(panel.bounds("seg-indicator"));
+        panel.open_tab(Tab::Settings);
+        advance(&mut panel, 65);
+        let middle = top(panel.bounds("seg-indicator"));
+        assert!(middle > start + 1. && middle < top(panel.bounds("seg-4")));
+        panel.open_tab(Tab::Clipboard);
+        assert!(close(top(panel.bounds("seg-indicator")), middle));
+        advance(&mut panel, 350);
+        assert_indicator_aligned(&mut panel, 1);
+        panel.cx.update(|_, app| app.set_reduce_motion(true));
+        panel.open_tab(Tab::Account);
+        assert_indicator_aligned(&mut panel, 3);
     }
 
     #[test]
@@ -9238,38 +9205,71 @@ mod headless {
         assert!(close(height(last), 28.0), "{last:?}");
     }
 
-    /// The open/close motion is time-based and painted, so the harness can
-    /// only pin its state machine: a tray show request reveals the panel on
-    /// the next poll tick, a close request plays the close animation and
-    /// hides when it ends, and a reveal that lands mid-close wins.
+    // A viewport-sized quad alone is insufficient: sliding its origin down
+    // exposes the desktop between the native top border and the caption.
+    fn assert_panel_covered(panel: &mut Panel) {
+        panel.cx.update(|window, _| {
+            let size = window.viewport_size().scale(window.scale_factor());
+            assert!(
+                window.painted_quads().iter().any(|q| {
+                    q.bounds.origin == Default::default()
+                        && q.bounds.size == size
+                        && q.background
+                            .as_solid()
+                            .is_some_and(|color| color.is_opaque())
+                }),
+                "the opaque panel background must cover the viewport from (0, 0)"
+            );
+        });
+        assert!(
+            close(top(panel.bounds("caption-close")), 0.),
+            "caption must remain at the top"
+        );
+    }
+
+    #[test]
+    fn panel_top_stays_covered_during_open_close_and_reversal() {
+        for (theme, scale) in [
+            (gpui::WindowAppearance::Light, 1.5),
+            (gpui::WindowAppearance::Dark, 1.25),
+        ] {
+            let mut panel = Panel::new(theme);
+            panel.cx.simulate_scale_factor_change(scale);
+            panel.cx.update(|_, app| app.set_reduce_motion(false));
+            panel.draw();
+            assert_panel_covered(&mut panel);
+            panel.with(|view, _| view.reveal());
+            assert_panel_covered(&mut panel);
+            for ms in [16, 32, 80, 200] {
+                advance(&mut panel, ms);
+                assert_panel_covered(&mut panel);
+            }
+            panel.with(|view, _| view.closing = true);
+            advance(&mut panel, 64);
+            assert_panel_covered(&mut panel);
+            panel.with(|view, _| view.reveal());
+            advance(&mut panel, 16);
+            assert_panel_covered(&mut panel);
+        }
+    }
+
     #[test]
     fn tray_show_and_hide_requests_drive_the_reveal_state() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         panel.cx.simulate_scale_factor_change(1.5);
         panel.draw();
         assert!(panel.read(|view| !view.revealed && !view.closing));
-        let assert_painted = |panel: &mut Panel| {
-            panel.cx.update(|window, _| {
-                let size = window.viewport_size().scale(window.scale_factor());
-                assert!(window.painted_quads().iter().any(|q| {
-                    q.bounds.size == size
-                        && q.background
-                            .as_solid()
-                            .is_some_and(|color| color.is_opaque())
-                }));
-            });
-        };
-        assert_painted(&mut panel);
+        assert_panel_covered(&mut panel);
         assert_fixed_frame(&mut panel);
 
         let click_tray = |panel: &mut Panel| {
             crate::tray::toggle_panel();
             advance(panel, POLL_INTERVAL.as_millis() as u64);
-            assert_painted(panel);
+            assert_panel_covered(panel);
         };
         click_tray(&mut panel);
         assert!(
-            panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 1),
+            panel.read(|view| view.revealed && !view.closing),
             "a tray show request reveals the panel on the next poll tick"
         );
 
@@ -9281,7 +9281,7 @@ mod headless {
 
         // A tray click during the slide reopens the panel.
         click_tray(&mut panel);
-        assert!(panel.read(|view| view.revealed && !view.closing && view.reveal_epoch == 2));
+        assert!(panel.read(|view| view.revealed && !view.closing));
 
         // Close again before the cancelled close timer expires.
         panel.with(|view, cx| view.request_close(cx));
@@ -9292,7 +9292,7 @@ mod headless {
         assert!(panel.read(|view| view.closing));
         advance(&mut panel, POLL_INTERVAL.as_millis() as u64);
         assert!(panel.read(|view| !view.revealed && !view.closing));
-        assert_painted(&mut panel);
+        assert_panel_covered(&mut panel);
         assert_fixed_frame(&mut panel);
     }
 
@@ -9575,6 +9575,22 @@ mod headless {
         );
         let thumb3 = panel.bounds("scroll-thumb-settings-scroll");
         assert!(top(thumb3) > top(thumb2));
+    }
+
+    #[test]
+    fn reversing_a_switch_does_not_jump_to_the_previous_endpoint() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| view.settings.clipboard = false);
+        panel.open_tab(Tab::Clipboard);
+        let start = left(panel.bounds("clip-row-knob"));
+        panel.with(|view, _| view.settings.clipboard = true);
+        advance(&mut panel, 45);
+        let middle = left(panel.bounds("clip-row-knob"));
+        assert!(middle > start && middle < start + 22.);
+        panel.with(|view, _| view.settings.clipboard = false);
+        assert!(close(left(panel.bounds("clip-row-knob")), middle));
+        advance(&mut panel, 300);
+        assert!(close(left(panel.bounds("clip-row-knob")), start));
     }
 
     /// WinUI `ToggleSwitch` geometry: 40x20 track, a 12px knob 3px in from its
@@ -10618,6 +10634,47 @@ mod headless {
                 6.0
             };
             panel.scroll(page_selector(Tab::Settings), delta);
+        }
+    }
+
+    #[test]
+    fn settings_log_path_leaves_the_full_action_inside_the_card() {
+        for (theme, scale) in [
+            (gpui::WindowAppearance::Light, 1.5),
+            (gpui::WindowAppearance::Dark, 1.25),
+        ] {
+            let mut panel = Panel::new(theme);
+            panel.cx.simulate_scale_factor_change(scale);
+            panel.with(|view, _| {
+                view.peers = vec![peer(
+                    "AA11",
+                    "Redmi K20 Pro Premium Edition",
+                    "192.0.2.4",
+                    true,
+                )];
+            });
+            panel.open_tab(Tab::Settings);
+            scroll_settings_into_view(&mut panel, "settings-open-log");
+            let card = panel.bounds("card-service");
+            let action = panel.bounds("settings-open-log");
+            let track = panel.bounds("hide-panel-on-blur-track");
+            assert!(
+                close(right(action), right(track)),
+                "log action {action:?} outside padding in {card:?}"
+            );
+            // The inbox link has the same icon box and six full-width characters,
+            // without a long path alongside it. Compare in the active font/DPI.
+            let inbox = panel.bounds("settings-open-inbox");
+            assert!(
+                width(action) + 1. >= width(inbox) && close(height(action), 28.),
+                "truncated log action {action:?}"
+            );
+            let path = panel.bounds("settings-log-path");
+            assert!(right(path) + 7. <= left(action) && width(path) > 0.);
+            assert!(
+                close(height(path), ui::CAPTION.line),
+                "path should stay on one line: {path:?}"
+            );
         }
     }
 
